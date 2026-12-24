@@ -140,13 +140,23 @@ def company_list(args):
     return {"companies": [{"id": c["id"], "name": c["name"]} for c in ledger.companies()]}
 
 
+def _with_next_number(company: dict, issued: list) -> dict:
+    """The company with the number its next invoice gets if dated today: the stored
+    `next_seq` is only a floor."""
+    n = company["numbering"]
+    number, _ = numbering.next_number(n["pattern"], _this_year(company), issued, n)
+    return {"company": company, "next_invoice_number": number}
+
+
 @tool("invoice_company_get",
       "Show the profile of a sender company, as used on its invoices. company may be left "
-      "out while there is only one.", COMPANY_ARG, setup=False)
+      "out while there is only one. numbering.next_seq is a starting number; "
+      "next_invoice_number is what the next invoice gets.", COMPANY_ARG, writes=True, setup=False)
 def company_get(args):
     if args.get("company") is None and not ledger.company_ids():
         return f"No company is set up yet. {SETUP_FIRST}."
-    return _the_company(args.get("company"))
+    company = _the_company(args.get("company"))
+    return _with_next_number(company, ledger.issued(company["id"]))
 
 
 def _year_of(pattern: str, number: str) -> tuple[int, int]:
@@ -167,8 +177,9 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
       "vat_id, vat_label, registration_id, registration_label, email, iban, bic, bank, "
       "payment_terms_days, default_vat_rate (\"21\"), tax_name, currency, locale "
       "(nl-NL, de-DE, en-GB, en-US), timezone, numbering {pattern (\"INV-{YYYY}-{seq:4}\"), "
-      "next_seq, seq_year}. At first setup ask for the last invoice number already used "
-      "in the series and pass it as last_invoice_number; numbering then continues after it. "
+      "next_seq, seq_year}; next_seq is a starting number, and in the answer "
+      "next_invoice_number is what the next invoice gets. At first setup ask for the "
+      "last invoice number already used in the series and pass it as last_invoice_number; numbering then continues after it. "
       "Changing numbering.pattern continues the current series at its next number; next_seq "
       "and last_invoice_number can raise that number, never bring it below what was already "
       "issued that year.",
@@ -222,9 +233,9 @@ def company_set(args):
         n["seq_year"], seq = _year_of(n["pattern"], last.strip())
         n["next_seq"] = seq + 1
     company = model.validate_company(company)
-    next_number, _ = numbering.next_number(n["pattern"], year, issued, n)
+    answer = _with_next_number(company, issued)
     store.write_json(f"companies/{cid}.json", company)
-    return {"company": company, "next_invoice_number": next_number}
+    return answer
 
 
 # ---------------------------------------------------------------- customers
