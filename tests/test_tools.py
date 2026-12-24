@@ -364,6 +364,25 @@ class TestCompanies(ToolsTestBase):
         self.assertEqual(store.read_json("companies/example.json"), first)
         self.assertEqual(store.listdir("companies"), ["example.json", "second.json"])
 
+    def test_currency_change_waits_for_this_companys_open_drafts(self):
+        self.setup_company()
+        self.setup_second()
+        self.setup_customer()
+        drafts = [self.new(company="example", items=ITEMS)[0] for _ in range(2)]
+        other, _ = self.new(company="second", items=ITEMS)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"currency": "eur"}})
+        before = store.read_json("companies/example.json")
+        change = {"company": "example", "fields": {"currency": "USD"}}
+        text = self.fails("invoice_company_set", change)
+        self.assertIn("currency", text)
+        self.assertIn("finalize or discard", text)
+        self.assertNotIn(other, text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+        for draft in drafts:
+            self.assertIn(draft, text)
+            self.ok("invoice_discard", {"draft_id": draft})
+        self.assertEqual(self.ok_json("invoice_company_set", change)["company"]["currency"], "USD")
+
     def test_a_new_company_takes_nothing_from_the_first(self):
         self.setup_company()
         text = self.fails("invoice_company_set",
@@ -402,6 +421,63 @@ class TestCompanies(ToolsTestBase):
         for cid, seq in (("example", 13), ("second", 4)):
             r = self.ok_json("invoice_company_set", {"company": cid, "fields": {}})
             self.assertEqual(r["next_invoice_number"], f"INV-{year}-{seq:04}")
+
+    def test_invalid_issued_sequence_blocks_company_update_before_writing(self):
+        self.setup_company()
+        before = store.read_json("companies/example.json")
+        store.write_json("invoices/example/N1.json", {"seq": 1})
+        text = self.fails("invoice_company_set", {"company": "example", "fields": {"bank": "Other"}})
+        self.assertIn("invoices/example/N1.json", text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+
+    def set_pattern(self, pattern):
+        return self.ok_json("invoice_company_set", {
+            "company": "example", "fields": {"numbering": {"pattern": pattern}}})
+
+    def issue_number(self, year):
+        draft = self.new(items=ITEMS, invoice_date=f"{year}-01-15", **{"from": "none"})
+        return self.finalize(*draft)["invoice_number"]
+
+    def test_pattern_change_does_not_count_a_literal_digit_as_sequence(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-1{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-11")
+        self.set_pattern("{YYYY}-{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-2")
+
+    def test_pattern_change_continues_each_invoice_year(self):
+        self.setup_company()
+        self.setup_customer()
+        self.assertEqual(self.issue_number(2025), "INV-2025-0001")
+        self.assertEqual(self.issue_number(self.year), f"INV-{self.year}-0001")
+        self.set_pattern("B{YYYY}-{seq:4}")
+        self.assertEqual(self.issue_number(2025), "B2025-0002")
+        self.assertEqual(self.issue_number(self.year), f"B{self.year}-0002")
+
+    def test_pattern_change_skips_a_clash_without_overwriting_files(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-{seq:1}2")
+        first = self.issue_number(self.year)
+        self.assertEqual(first, f"{self.year}-12")
+        paths = [pathlib.Path(store.path(f"invoices/example/{first}.{ext}")) for ext in ("json", "pdf")]
+        before = [path.read_bytes() for path in paths]
+        out = self.set_pattern("{YYYY}-1{seq:1}")
+        self.assertEqual(out["next_invoice_number"], f"{self.year}-13")
+        second = self.issue_number(self.year)
+        self.assertEqual(second, f"{self.year}-13")
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        self.assertEqual(store.read_json(f"invoices/example/{second}.json").get("seq"), 3)
+
+    def test_pattern_change_does_not_carry_over_a_clash(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-{seq:1}2")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-12")
+        self.set_pattern("{YYYY}-1{seq:1}")
+        self.set_pattern("B{YYYY}-{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"B{self.year}-2")
 
     def test_a_pattern_change_counts_an_open_claim(self):
         self.setup_company()
@@ -480,6 +556,23 @@ class TestCompanies(ToolsTestBase):
         out = self.ok_json("invoice_company_set", {"company": "example", "fields": {}})
         self.assertEqual(out["next_invoice_number"], f"INV-{self.year}-0042")
 
+    def test_next_seq_with_null_year_defaults_to_this_year_without_a_stored_year(self):
+        self.setup_company()
+        for cid, fields in (("example", {}), ("second", COMPANY)):
+            with self.subTest(company=cid):
+                out = self.ok_json("invoice_company_set", {"company": cid, "fields": {
+                    **fields, "numbering": {"next_seq": 42, "seq_year": None}}})
+                self.assertEqual(out["company"]["numbering"]["seq_year"], self.year)
+                self.assertEqual(out["next_invoice_number"], f"INV-{self.year}-0042")
+
+    def test_null_year_with_next_seq_preserves_another_years_starting_number(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year - 1}-0007")
+        before = store.read_json("companies/example.json")
+        text = self.fails("invoice_company_set", {"company": "example", "fields": {
+            "numbering": {"next_seq": 42, "seq_year": None}}})
+        self.assertIn("numbering.seq_year: cannot be cleared", text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+
     def test_the_setup_gate_needs_a_company(self):
         refused = "error: Set up a company first (invoice_company_set)"
         store.write_json("company.json", COMPANY)           # not where companies live
@@ -544,6 +637,23 @@ class TestCompany(ToolsTestBase):
             **COMPANY, "numbering": {"pattern": "X" * 21 + "-{YYYY}-{seq:4}"}}})
         self.assertIn("at most 20 characters", text)
         self.assertFalse(store.exists("companies/example.json"))
+
+    def test_pattern_spaces_refused_only_when_set(self):
+        self.setup_company()
+        self.setup_customer()
+        for pattern in (" {YYYY}-{seq:1}", "{YYYY}-{seq:1} ", "{YYYY}  {seq:1}"):
+            with self.subTest(pattern=pattern):
+                text = self.fails("invoice_company_set", {
+                    "company": "example", "fields": {"numbering": {"pattern": pattern}}})
+                self.assertIn("numbering.pattern", text)
+                self.assertIn("start or end with a space", text)
+                self.assertIn("two spaces in a row", text)
+        company = store.read_json("companies/example.json")
+        company["numbering"]["pattern"] = " {YYYY}  {seq:1} "
+        store.write_json("companies/example.json", company)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"bank": "Other Bank"}})
+        draft = self.new(items=ITEMS, invoice_date="2026-01-15")
+        self.assertEqual(self.finalize(*draft)["invoice_number"], " 2026  1 ")
 
     def test_pattern_change_carries_series_forward(self):
         self.setup_company()
@@ -1156,6 +1266,8 @@ class TestSenders(ToolsTestBase):
             for cid in ("example", "second"):
                 rows = self.ok_json("invoice_list", {"company": cid})[kind]
                 self.assertEqual(rows, [r for r in out[kind] if r["company_id"] == cid])
+        draft = next(d for d in out["drafts"] if d["company_id"] == "example")
+        self.ok("invoice_discard", {"draft_id": draft["draft_id"]})
         self.ok("invoice_company_set", {"company": "example",
                                         "fields": {"currency": "USD", "name": "Changed"}})
         row = self.ok_json("invoice_list", {"company": "example"})["invoices"][0]

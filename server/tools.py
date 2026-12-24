@@ -189,25 +189,31 @@ def company_set(args):
         raise ValidationError("numbering: expected an object")
     if "pattern" in num_patch:
         numbering.validate_pattern(num_patch["pattern"])
-        numbering.check_new_pattern_length(num_patch["pattern"])
+        numbering.check_new_pattern(num_patch["pattern"])
     company = model.merge_company(current, fields, cid)
+    if current is not None and company["currency"] != current["currency"]:
+        drafts = sorted(d["draft_id"] for d in _records("drafts") if d.get("company_id") == cid)
+        if drafts:
+            raise ValidationError(
+                f"currency: finalize or discard the open drafts of company {cid} "
+                f"({', '.join(drafts)}) first")
     n = company["numbering"]
     year = _this_year(company)
-    old_pattern = (current or model.COMPANY_DEFAULTS)["numbering"]["pattern"]
-    floor_year = (current or model.COMPANY_DEFAULTS)["numbering"]["seq_year"]
+    old = (current or model.COMPANY_DEFAULTS)["numbering"]
+    old_pattern, floor_year = old["pattern"], old["seq_year"]
     if n["pattern"] != old_pattern and floor_year not in (None, year):
         # The floor is one (year, seq) pair; a pattern change would replace it.
         raise ValidationError(
             f"numbering.pattern: a starting number for {floor_year} is set; change the "
             f"pattern after issuing that year's invoices, or set last_invoice_number "
             f"for the current year first")
-    if "next_seq" in num_patch and "seq_year" not in num_patch:
+    if "next_seq" in num_patch and num_patch.get("seq_year") is None:
         n["seq_year"] = year                # a bare next_seq is for this year
+    issued = ledger.issued(cid)
     if n["pattern"] != old_pattern and "next_seq" not in num_patch:
-        # Ruling R5: carry the series forward from the old pattern's next number.
-        _number, seq = numbering.next_number(old_pattern, year, ledger.numbers(cid),
-                                             (current or model.COMPANY_DEFAULTS)["numbering"])
-        n["next_seq"], n["seq_year"] = seq, year
+        # A clash under the old pattern need not be a clash under the new one.
+        n["next_seq"] = numbering.next_seq(old_pattern, year, issued, old)
+        n["seq_year"] = year
     last = args.get("last_invoice_number")
     if last is not None:
         if not isinstance(last, str):
@@ -215,8 +221,8 @@ def company_set(args):
         n["seq_year"], seq = _year_of(n["pattern"], last.strip())
         n["next_seq"] = seq + 1
     company = model.validate_company(company)
+    next_number, _ = numbering.next_number(n["pattern"], year, issued, n)
     store.write_json(f"companies/{cid}.json", company)
-    next_number, _ = numbering.next_number(n["pattern"], year, ledger.numbers(cid), n)
     return {"company": company, "next_invoice_number": next_number}
 
 

@@ -507,9 +507,13 @@ class TestFinalize(FinalizeTestBase):
                 with self.assertRaises(Crash):
                     self.finalize(a, ref_a)
                 finalize._STEP_HOOK = None
+                if step != "done":
+                    claim = store.read_json("finalizing/example/INV-2026-0001.json")
+                    self.assertEqual((claim.get("seq"), claim.get("seq_year")), (1, 2026))
                 pkg = self.finalize(a, ref_a)
                 self.assertEqual(pkg["invoice_number"], "INV-2026-0001")
-                self.assert_complete("example", "INV-2026-0001", a)
+                rec = self.assert_complete("example", "INV-2026-0001", a)
+                self.assertEqual((rec.get("seq"), rec.get("seq_year")), (1, 2026))
                 self.assertEqual(self.files("finalizing/example"), [])
 
     def test_crash_during_resume_still_converges(self):
@@ -813,9 +817,13 @@ class TestFinalize(FinalizeTestBase):
         a, ref_a = self.new_draft()
         self.assertEqual(self.finalize(a, ref_a)["invoice_number"],
                          "INV-2026-0012")
+        rec = self.assert_complete("example", "INV-2026-0012", a)
+        self.assertEqual((rec.get("seq"), rec.get("seq_year")), (12, 2026))
         b, ref_b = self.new_draft(invoice_date="2027-01-04", period="2026-12")
         self.assertEqual(self.finalize(b, ref_b)["invoice_number"],
                          "INV-2027-0001")
+        rec = self.assert_complete("example", "INV-2027-0001", b)
+        self.assertEqual((rec.get("seq"), rec.get("seq_year")), (1, 2027))
 
     def test_data_dir_template_change_after_approval_refused(self):
         draft_id, ref = self.new_draft()

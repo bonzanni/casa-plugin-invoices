@@ -4,7 +4,7 @@ The caller holds `store.write_lock()` for `finalize` (the dispatcher does, for
 every writing tool); nothing here takes it, since it is not reentrant.
 
 A finalize writes, in order and each durable before the next:
-`finalizing/<company>/<n>.json` (the claim: company, number, request id, source
+`finalizing/<company>/<n>.json` (the claim: company, number, sequence, year, request id, source
 draft, frozen content, rendered email), `invoices/<company>/<n>.pdf`,
 `invoices/<company>/<n>.json`, then deletes the draft and the claim.
 Every finalize first completes all companies' open claims, so a
@@ -169,13 +169,15 @@ def finalize(draft_id: str, approval_ref: str, plugin_root: str) -> dict:
             "get approval for its Ref before finalizing")
 
     year = model.parse_date(content["invoice_date"], "invoice_date").year
-    number, _seq = numbering.next_number(
+    number, seq = numbering.next_number(
         company["numbering"]["pattern"], year,
-        ledger.numbers(company_id), company["numbering"])
+        ledger.issued(company_id), company["numbering"])
 
     record = {
         "company_id": company_id,
         "invoice_number": number,
+        "seq": seq,
+        "seq_year": year,
         "request_id": f"invoice:{company_id}:{number}",
         "source_draft": draft_id,
         "content": content,
