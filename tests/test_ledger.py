@@ -44,6 +44,16 @@ class TestLedger(unittest.TestCase):
                                             f"{root}/a/N1.json: not an invoice record"):
                     listing()
 
+    def test_a_record_of_another_number_than_its_file_is_named(self):
+        for root, listing in (("invoices", ledger.invoices), ("finalizing", ledger.claims)):
+            for number in ("INV-2026-0001", None):
+                with self.subTest(root=root, number=number):
+                    rel = f"{root}/a/000-backup.json"
+                    store.write_json(rel, {"invoice_number": number})
+                    with self.assertRaisesRegex(store.StoreError, f"^{rel}: not the record of 000-backup$"):
+                        listing()
+                    store.delete(rel)
+
     def test_a_bare_number_one_company_has_resolves(self):
         store.write_json("invoices/a/INV-2026-0007.json", {})
         self.assertEqual(ledger.resolve("INV-2026-0007"), ("a", "INV-2026-0007"))
@@ -88,6 +98,17 @@ class TestLedger(unittest.TestCase):
         for company_id in ("zz", "A/b"):
             with self.assertRaisesRegex(model.ValidationError, "no company"):
                 ledger.company(company_id)
+
+    def test_a_company_record_that_is_not_the_companys_is_named(self):
+        store.write_json("companies/b.json", {"id": "b"})
+        for record in ({"id": "b"}, {"name": "Example B.V."}, {"id": None}, [], ["c"], "c"):
+            with self.subTest(record=record):
+                store.write_json("companies/c.json", record)
+                for call in (lambda: ledger.company("c"), ledger.companies):
+                    with self.assertRaisesRegex(
+                            store.StoreError, r"^companies/c\.json: not the record of company c$"):
+                        call()
+        self.assertEqual(ledger.company("b"), {"id": "b"})
 
     def test_a_qualified_reference_stays_with_its_company(self):
         store.write_json("invoices/a/N1.json", {})

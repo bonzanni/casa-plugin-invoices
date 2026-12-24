@@ -351,6 +351,31 @@ class TestFinalize(FinalizeTestBase):
                                  sorted([f"{pending[0]}.json", f"{new[0]}.json"]))
                 self.assertEqual(len(os.listdir(os.path.join(self.handoff, "invoices"))), 1)
 
+    def test_a_stray_copy_of_another_invoice_among_the_claims_stops_recovery(self):
+        n = "INV-2026-0001"
+        self.finalize(*self.new_draft())
+        issued = self.invoice_bytes("example")
+        draft_id, ref = self.new_draft(company="second")
+        self.crash_at("pdf")
+        with self.assertRaises(Crash):
+            self.finalize(draft_id, ref)
+        finalize._STEP_HOOK = None
+        claim = store.read_json(f"finalizing/second/{n}.json")
+        pending = self.invoice_bytes("second")
+        self.assertEqual(list(pending), [f"{n}.pdf"])
+        stray = "finalizing/second/000-backup.json"
+        store.write_json(stray, store.read_json(f"invoices/example/{n}.json"))
+        for call in (finalize.resume_pending, lambda: self.finalize(draft_id, ref)):
+            with self.assertRaisesRegex(store.StoreError, stray):
+                call()
+            self.assertEqual(store.read_json(f"finalizing/second/{n}.json"), claim)
+            self.assertEqual(self.invoice_bytes("second"), pending)
+            self.assertEqual(self.invoice_bytes("example"), issued)
+            self.assertTrue(store.exists(f"drafts/{draft_id}.json"))
+        store.delete(stray)                 # resolved by hand: the claim completes as approved
+        self.assertEqual(self.finalize(draft_id, ref)["invoice_number"], n)
+        self.assertEqual(self.assert_complete("second", n, draft_id)["content"], claim["content"])
+
     def test_resume_precedes_even_the_first_lookup(self):
         draft = self.new_draft()
         with mock.patch.object(finalize, "resume_pending", side_effect=Crash) as resume, \

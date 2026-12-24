@@ -647,14 +647,6 @@ def _stored_customer(cid) -> dict:
     return customer
 
 
-def _stored_company(company_id) -> dict:
-    """The company stored under `company_id`, when the record carries that id itself."""
-    company = _company(company_id)
-    if company.get("id") != company_id:
-        raise ValidationError(f"companies/{company_id}.json is another company's record")
-    return company
-
-
 def _line(label: str, value: str) -> dict:
     """A card line, for a value that is shown exactly as it is; else ValidationError."""
     if not isinstance(value, str) or value != _plain(value) or len(value) > LINE_VALUE_MAX:
@@ -681,7 +673,7 @@ def _describe_finalize(args: dict) -> list[dict]:
     else:
         draft, number = _draft(draft_id), None
         company_id = draft["company_id"]
-        content = _content(draft, _stored_company(company_id), _customer(draft["customer_id"]))
+        content = _content(draft, _company(company_id), _customer(draft["customer_id"]))
     if invoice.compute_ref(content) != args.get("approval_ref"):
         return []
     _check_finalize_customer(draft_id, args.get("customer"))
@@ -697,7 +689,7 @@ def _describe_discard(args: dict) -> list[dict]:
     draft = _draft(draft_id)
     if finalize.is_draft_locked(draft_id):
         return []
-    company = _stored_company(draft["company_id"])
+    company = _draft_company(draft)
     customer = _stored_customer(draft["customer_id"])
     total = invoice.totals(draft["line_items"], draft["vat_rate"], company["currency"])
     return _invoice_lines(_named(company.get("name"), company["id"]),

@@ -19,6 +19,9 @@ def company(company_id: str) -> dict:
     if model.is_company_id(company_id):
         record = store.read_json(f"companies/{company_id}.json")
         if record is not None:
+            if not isinstance(record, dict) or record.get("id") != company_id:
+                raise store.StoreError(
+                    f"companies/{company_id}.json: not the record of company {company_id}")
             return record
     raise model.ValidationError(f"no company {company_id} (see invoice_company_list)")
 
@@ -51,6 +54,10 @@ def _records(root: str, company_id: str | None) -> list[dict]:
             if record is not None:  # A claim can disappear between listing and reading.
                 if not isinstance(record, dict):
                     raise store.StoreError(f"{rel}: not an invoice record")
+                # Finalize and recovery act on the number inside the record, so a copy
+                # under another name would stand in for the invoice of that number.
+                if record.get("invoice_number", number) != number:
+                    raise store.StoreError(f"{rel}: not the record of {number}")
                 record["company_id"] = cid
                 records.append(record)
     return records
