@@ -15,6 +15,7 @@ from model import ValidationError  # noqa: E402
 
 COMPANY = model.validate_company({
     **copy.deepcopy(model.COMPANY_DEFAULTS),
+    "id": "example",
     "name": "Example Holding B.V.",
     "address_lines": ["Keizersgracht 1", "1015 CJ Amsterdam"],
     "country": "Netherlands",
@@ -37,6 +38,20 @@ ITEMS = [
 ]
 
 
+TEMPLATE = "Subject: Invoice {invoice_number}\n\nPlease pay {total}.\n"
+
+A = COMPANY
+B = {**A, "id": "second", "name": "Second Co B.V.", "payment_terms_days": 14}
+USD = {**B, "id": "usd", "currency": "USD"}
+
+
+def load(company_id):
+    for company in (A, B, USD):
+        if company["id"] == company_id:
+            return company
+    raise ValidationError(f"company {company_id}: no such company")
+
+
 def _source(n_items=7, period="2026-11"):
     items = [{"id": f"L{i}", "description": f"Item {i}", "detail": "",
               "qty": "1", "unit_price": f"{i}00.00"} for i in range(1, n_items + 1)]
@@ -56,8 +71,29 @@ def _new(**kw):
     args = {"period": None, "invoice_date": None, "items": None}
     source = kw.pop("source", None)
     customer = kw.pop("customer", CUSTOMER)
+    company = kw.pop("company", COMPANY)
     args.update(kw)
-    return invoice.new_draft(customer, COMPANY, source, **args)
+    return invoice.new_draft(customer, company, source, **args)
+
+
+SOURCE = _source()
+
+
+def draft_for(company):
+    return _new(company=company, items=ITEMS, invoice_date="2026-11-30", period="2026-11")
+
+
+def switch_to(company_id):
+    return {"op": "set", "field": "company", "value": company_id}
+
+
+def ref_for(draft, company):
+    return invoice.compute_ref(invoice.frozen_content(draft, company, CUSTOMER, TEMPLATE))
+
+
+def summary_for(draft, company):
+    content = invoice.frozen_content(draft, company, CUSTOMER, TEMPLATE)
+    return invoice.render_summary(draft, content, invoice.compute_ref(content))
 
 
 class TestTotals(unittest.TestCase):
@@ -213,7 +249,7 @@ class TestEdits(unittest.TestCase):
         self.draft = _new(items=ITEMS, invoice_date="2026-11-30", period="2026-11")
 
     def edit(self, *ops, draft=None):
-        return invoice.apply_edits(draft or self.draft, list(ops), COMPANY, CUSTOMER)
+        return invoice.apply_edits(draft or self.draft, list(ops), CUSTOMER, load)
 
     def test_edits_all_or_nothing(self):
         before = copy.deepcopy(self.draft)
@@ -255,7 +291,7 @@ class TestEdits(unittest.TestCase):
     def test_set_invoice_date_uses_customer_terms(self):
         cust = {**CUSTOMER, "payment_terms_days": 14}
         d = invoice.apply_edits(self.draft, [{"op": "set", "field": "invoice_date",
-                                              "value": "2026-12-01"}], COMPANY, cust)
+                                              "value": "2026-12-01"}], cust, load)
         self.assertEqual(d["due_date"], "2026-12-15")
 
     def test_remove_last_item_refused(self):
@@ -289,9 +325,9 @@ class TestEdits(unittest.TestCase):
                 with self.assertRaisesRegex(ValidationError, needle):
                     self.edit(op)
         with self.assertRaises(ValidationError):
-            invoice.apply_edits(self.draft, [], COMPANY, CUSTOMER)
+            invoice.apply_edits(self.draft, [], CUSTOMER, load)
         with self.assertRaises(ValidationError):
-            invoice.apply_edits(self.draft, {"op": "remove_item", "id": "L1"}, COMPANY, CUSTOMER)
+            invoice.apply_edits(self.draft, {"op": "remove_item", "id": "L1"}, CUSTOMER, load)
 
     def test_malformed_op_refused(self):
         for op in ({"op": ["set"]}, {"op": {"set": 1}}, {"op": None}, {"op": 5}, {},
@@ -309,9 +345,6 @@ class TestEdits(unittest.TestCase):
                          840000)
 
 
-TEMPLATE = "Subject: Invoice {invoice_number}\n\nPlease pay {total}.\n"
-
-
 class TestRef(unittest.TestCase):
     def setUp(self):
         self.draft = _new(items=ITEMS, invoice_date="2026-11-30", period="2026-11")
@@ -320,7 +353,10 @@ class TestRef(unittest.TestCase):
         c = invoice.frozen_content(self.draft, COMPANY, CUSTOMER, TEMPLATE)
         self.assertEqual(set(c), {"company", "customer", "customer_id", "invoice_date",
                                   "due_date", "period", "line_items", "vat_rate", "notes",
-                                  "source_invoice", "email_template", "totals"})
+                                  "source_invoice", "source_company", "email_template",
+                                  "totals"})
+        self.assertEqual(c["company"]["id"], "example")
+        self.assertIsNone(c["source_company"])
         self.assertEqual(c["email_template"], TEMPLATE)
         self.assertNotIn("numbering", c["company"])
         self.assertNotIn("email_template", c["customer"])
@@ -366,7 +402,7 @@ class TestRef(unittest.TestCase):
         for op in ({"op": "set", "field": "notes", "value": "PO 1"},
                    {"op": "change_item", "id": "L2", "field": "qty", "value": "3"},
                    {"op": "set", "field": "period", "value": None}):
-            d = invoice.apply_edits(self.draft, [op], COMPANY, CUSTOMER)
+            d = invoice.apply_edits(self.draft, [op], CUSTOMER, load)
             c2 = invoice.frozen_content(d, COMPANY, CUSTOMER, TEMPLATE)
             self.assertNotEqual(invoice.compute_ref(c1), invoice.compute_ref(c2), op)
 
@@ -414,9 +450,9 @@ def _cells(row: str) -> list[str]:
 
 class TestSummary(unittest.TestCase):
     def summary(self, edits=(), customer=CUSTOMER, company=COMPANY, items=ITEMS):
-        draft = _new(customer=customer, items=items, invoice_date="2026-11-30")
+        draft = _new(customer=customer, company=company, items=items, invoice_date="2026-11-30")
         if edits:
-            draft = invoice.apply_edits(draft, list(edits), company, customer)
+            draft = invoice.apply_edits(draft, list(edits), customer, lambda _id: company)
         draft["draft_id"] = "AB23"
         content = invoice.frozen_content(draft, company, customer, TEMPLATE)
         return invoice.render_summary(draft, content, "f" * 32)
@@ -432,6 +468,7 @@ class TestSummary(unittest.TestCase):
         ref = "0123456789abcdef0123456789abcdef"
         expected = (
             "**Draft D7K2 — Acme Biotech B.V. — November 2026**\n"
+            "From: Example Holding B.V. (example)\n"
             "Invoice date: 30-11-2026 · Due: 30-12-2026 (30 days)\n"
             "Copied from: INV-2026-0011\n"
             "\n"
@@ -544,11 +581,149 @@ class TestSummary(unittest.TestCase):
             {"op": "set", "field": "notes", "value": "PO *4711*"}])
         lines = text.split("\n")
         self.assertEqual(lines[0], "**Draft AB23 — A\\*B \\| C \\[x\\]**")
-        self.assertEqual(lines[1], "Invoice date: 30-11-2026 · Due: 01-12-2026 (1 day)")
-        self.assertEqual(lines[2], "Notes: PO \\*4711\\*")
-        self.assertEqual(lines[3], "")
+        self.assertEqual(lines[1], "From: Example Holding B.V. (example)")
+        self.assertEqual(lines[2], "Invoice date: 30-11-2026 · Due: 01-12-2026 (1 day)")
+        self.assertEqual(lines[3], "Notes: PO \\*4711\\*")
+        self.assertEqual(lines[4], "")
         self.assertNotIn("Copied from", text)
         self.assertTrue(text.endswith("Draft: AB23\nRef: " + "f" * 32))
+
+    def test_the_summary_names_the_sender(self):
+        self.assertEqual(summary_for(draft_for(A), A).splitlines()[1],
+                         "From: Example Holding B.V. (example)")
+        self.assertEqual(summary_for(draft_for(B), B).splitlines()[1],
+                         "From: Second Co B.V. (second)")
+
+    def test_the_sender_name_is_escaped(self):
+        starred = {**A, "name": "A*B | C"}
+        self.assertEqual(summary_for(draft_for(starred), starred).splitlines()[1],
+                         "From: A\\*B \\| C (example)")
+
+    def test_copied_from_names_the_other_company(self):
+        copied = {"source": SOURCE, "invoice_date": "2026-11-30", "source_currency": "EUR"}
+        d = _new(company=B, source_company="example", **copied)
+        self.assertIn("\nCopied from: INV-2026-0011 (example)\n", summary_for(d, B))
+        self.assertEqual(summary_for(d, B).splitlines()[1], "From: Second Co B.V. (second)")
+        same = _new(company=A, source_company="example", **copied)
+        self.assertIn("\nCopied from: INV-2026-0011\n", summary_for(same, A))
+        unknown = _new(company=A, **copied)
+        self.assertIn("\nCopied from: INV-2026-0011\n", summary_for(unknown, A))
+
+
+class TestSender(unittest.TestCase):
+    """The company a draft is sent from: set at creation, switched by an edit."""
+
+    def test_a_draft_names_its_company_and_its_source(self):
+        d = invoice.new_draft(CUSTOMER, B, SOURCE, period=None, invoice_date="2026-11-30",
+                              items=None, source_company="example", source_currency="EUR")
+        self.assertEqual((d["company_id"], d["source_company"]), ("second", "example"))
+        self.assertEqual(d["line_items"], SOURCE["line_items"])
+
+    def test_a_draft_without_a_source_names_no_source_company(self):
+        d = _new(company=B, items=ITEMS, source_company="example", source_currency="USD")
+        self.assertEqual((d["company_id"], d["source_company"]), ("second", None))
+
+    def test_lines_are_not_copied_across_currencies(self):
+        with self.assertRaisesRegex(model.ValidationError, "give the items") as cm:
+            invoice.new_draft(CUSTOMER, USD, SOURCE, period=None, invoice_date="2026-11-30",
+                              items=None, source_company="example", source_currency="EUR")
+        self.assertEqual(str(cm.exception), "invoice INV-2026-0011 is in EUR and "
+                                            "Second Co B.V. invoices in USD; give the items")
+        d = invoice.new_draft(CUSTOMER, USD, SOURCE, period=None, invoice_date="2026-11-30",
+                              items=ITEMS, source_company="example", source_currency="EUR")
+        self.assertEqual(d["company_id"], "usd")
+        self.assertEqual([i["description"] for i in d["line_items"]],
+                         ["Management fee", "Travel expenses"])
+
+    def test_a_source_of_unknown_currency_is_copied(self):
+        self.assertEqual(_new(company=USD, source=SOURCE)["line_items"], SOURCE["line_items"])
+
+    def test_a_sender_switch_keeps_the_lines_and_moves_the_due_date(self):
+        d = draft_for(A)
+        self.assertEqual(d["due_date"], "2026-12-30")
+        e = invoice.apply_edits(d, [switch_to("second")], CUSTOMER, load)
+        self.assertEqual(e["company_id"], "second")
+        self.assertEqual(e["due_date"], "2026-12-14")
+        for k in ("line_items", "invoice_date", "period", "notes", "vat_rate",
+                  "source_invoice", "source_company"):
+            self.assertEqual(e[k], d[k], k)
+
+    def test_a_sender_switch_changes_only_the_company_and_the_due_date(self):
+        # Every kept field has a value the new company would not give by itself.
+        d = _new(source=SOURCE, invoice_date="2026-11-30", source_company="example",
+                 source_currency="EUR")
+        d["notes"] = "PO 4711"
+        other = {**B, "default_vat_rate": "9"}
+        e = invoice.apply_edits(d, [switch_to("second")], CUSTOMER,
+                                {"example": A, "second": other}.__getitem__)
+        self.assertEqual(e, {**d, "company_id": "second", "due_date": "2026-12-14"})
+        self.assertEqual((e["vat_rate"], e["source_invoice"], e["source_company"]),
+                         ("21", "INV-2026-0011", "example"))
+
+    def test_the_customers_own_terms_win_after_a_switch(self):
+        customer = {**CUSTOMER, "payment_terms_days": 7}
+        d = _new(customer=customer, items=ITEMS, invoice_date="2026-11-30")
+        e = invoice.apply_edits(d, [switch_to("second")], customer, load)
+        self.assertEqual((e["company_id"], e["due_date"]), ("second", "2026-12-07"))
+
+    def test_a_sender_switch_changes_the_ref(self):
+        d = draft_for(A)
+        e = invoice.apply_edits(d, [switch_to("second")], CUSTOMER, load)
+        self.assertNotEqual(ref_for(d, A), ref_for(e, B))
+
+    def test_the_company_id_alone_changes_the_ref(self):
+        twin = {**A, "id": "twin"}             # the same profile under another id
+        d = draft_for(A)
+        e = invoice.apply_edits(d, [switch_to("twin")], CUSTOMER,
+                                {"example": A, "twin": twin}.__getitem__)
+        self.assertEqual(e["due_date"], d["due_date"])
+        self.assertNotEqual(ref_for(d, A), ref_for(e, twin))
+
+    def test_the_source_company_is_frozen_and_changes_the_ref(self):
+        d = _new(company=B, source=SOURCE, source_company="example", source_currency="EUR")
+        content = invoice.frozen_content(d, B, CUSTOMER, TEMPLATE)
+        self.assertEqual(content["source_company"], "example")
+        self.assertNotEqual(ref_for(d, B), ref_for({**d, "source_company": "second"}, B))
+
+    def test_a_switch_to_the_same_company_changes_nothing(self):
+        d = draft_for(A)
+        self.assertEqual(invoice.apply_edits(d, [switch_to("example")], CUSTOMER, load), d)
+        # Not even the due date, when the company's terms changed since the draft.
+        self.assertEqual(invoice.apply_edits(d, [switch_to("example")], CUSTOMER,
+                                             lambda _id: {**A, "payment_terms_days": 5}), d)
+
+    def test_a_switch_to_an_unknown_company_is_refused(self):
+        d = draft_for(A)
+        with self.assertRaisesRegex(model.ValidationError, "nope"):
+            invoice.apply_edits(d, [switch_to("nope")], CUSTOMER, load)
+
+    def test_a_switch_across_currencies_is_refused(self):
+        d = draft_for(A)
+        with self.assertRaisesRegex(model.ValidationError, "start a new draft") as cm:
+            invoice.apply_edits(d, [switch_to("usd")], CUSTOMER, load)
+        self.assertEqual(str(cm.exception), "company: Second Co B.V. invoices in USD and "
+                                            "this draft is in EUR; start a new draft")
+
+    def test_operations_after_a_switch_use_the_new_company(self):
+        e = invoice.apply_edits(draft_for(A), [
+            switch_to("second"),
+            {"op": "set", "field": "invoice_date", "value": "2026-12-01"}], CUSTOMER, load)
+        self.assertEqual((e["company_id"], e["due_date"]), ("second", "2026-12-15"))
+
+    def test_a_switch_after_a_new_date_counts_from_that_date(self):
+        e = invoice.apply_edits(draft_for(A), [
+            {"op": "set", "field": "invoice_date", "value": "2026-12-01"},
+            switch_to("second")], CUSTOMER, load)
+        self.assertEqual((e["invoice_date"], e["due_date"]), ("2026-12-01", "2026-12-15"))
+
+    def test_company_is_listed_among_the_set_fields(self):
+        with self.assertRaisesRegex(model.ValidationError, r"use .*\bcompany\b"):
+            invoice.apply_edits(draft_for(A), [
+                {"op": "set", "field": "due_date", "value": "2026-12-01"}], CUSTOMER, load)
+
+    def test_content_is_refused_for_another_companys_draft(self):
+        with self.assertRaisesRegex(model.ValidationError, "example.*second"):
+            invoice.frozen_content(draft_for(A), B, CUSTOMER, TEMPLATE)
 
 
 if __name__ == "__main__":

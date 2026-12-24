@@ -17,8 +17,8 @@ PROTECTED = {"invoice_finalize", "invoice_discard", "invoice_customer_remove"}
 
 
 class TestManifest(unittest.TestCase):
-    def test_fifteen_tools(self):
-        self.assertEqual(len(invoices_server.TOOLS), 15)
+    def test_sixteen_tools(self):
+        self.assertEqual(len(invoices_server.TOOLS), 16)
 
     def test_the_describe_tool_is_declared_and_covers_the_protected_tools(self):
         casa = MANIFEST["casa"]
@@ -34,6 +34,11 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(set(contract["tools"]), set(invoices_server.TOOLS))
         for name, entry in contract["tools"].items():
             self.assertEqual(entry, {"result": "safe"}, name)
+
+    def test_provided_tools_are_the_registered_ones_sorted(self):
+        self.assertEqual(MANIFEST["casa"]["provides_tools"],
+                         [f"mcp__plugin_invoices_invoices__{name}"
+                          for name in sorted(invoices_server.TOOLS)])
 
     def test_protected_tools_are_exactly_the_three(self):
         names = {p["name"] for p in MANIFEST["casa"]["protectedTools"]}
@@ -52,7 +57,8 @@ class TestManifest(unittest.TestCase):
         writers = {n for n, t in invoices_server.TOOLS.items() if t["writes"]}
         self.assertEqual(writers, {
             "invoice_company_set", "invoice_customer_set", "invoice_customer_remove",
-            "invoice_new", "invoice_edit", "invoice_discard", "invoice_finalize"})
+            "invoice_new", "invoice_edit", "invoice_discard", "invoice_finalize",
+            "invoice_get", "invoice_package"})
 
     def test_mcp_json_points_at_server(self):
         mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))

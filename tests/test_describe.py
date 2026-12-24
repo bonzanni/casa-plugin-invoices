@@ -13,6 +13,8 @@ sys.path.insert(0, str(test_tools.SERVER))
 import finalize  # noqa: E402
 import store  # noqa: E402
 
+SENDER = "Example Holding B.V. (example)"
+SECOND = "Second Co B.V. (second)"
 NAMED = "Acme Biotech B.V. (acme)"
 TOTAL = "€ 10.596,99"                 # ITEMS: 8400.00 + 2 x 178.92, plus 21% BTW
 
@@ -53,25 +55,32 @@ class DescribeBase(test_tools.ToolsTestBase):
         return out
 
 
-class TestFinalize(DescribeBase):
     def args(self, draft, ref, customer="Acme Biotech B.V."):
         return {"draft_id": draft, "customer": customer, "approval_ref": ref}
 
-    def test_the_customer_the_period_and_the_total_of_the_draft(self):
+    def switch(self, draft, company):
+        """Move the draft to another sender; its new Ref."""
+        return self.draft_and_ref(self.ok("invoice_edit", {"draft_id": draft, "operations": [
+            {"op": "set", "field": "company", "value": company}]}))[1]
+
+
+class TestFinalize(DescribeBase):
+    def test_the_sender_the_customer_the_period_and_the_total_of_the_draft(self):
         draft, ref = self.new(items=ITEMS, period="2026-12", invoice_date="2026-12-31")
         self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
-            line("Customer", NAMED), line("Period", "December 2026"), line("Total", TOTAL)])
+            line("From", SENDER), line("Customer", NAMED),
+            line("Total", f"December 2026, {TOTAL}")])
 
-    def test_a_draft_with_no_period_gets_no_period_line(self):
+    def test_a_draft_with_no_period_still_shows_its_total(self):
         draft, ref = self.new(items=ITEMS, **{"from": "none"})
         self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
-            line("Customer", NAMED), line("Total", TOTAL)])
+            line("From", SENDER), line("Customer", NAMED), line("Total", TOTAL)])
 
     def test_the_customer_may_be_given_by_id_or_by_name_in_any_case(self):
         draft, ref = self.new(items=ITEMS)
         for given in ("acme", " ACME biotech b.v. "):
             self.assertEqual(len(self.describe("invoice_finalize",
-                                               self.args(draft, ref, given))), 2, given)
+                                               self.args(draft, ref, given))), 3, given)
 
     def test_no_line_for_a_reference_the_draft_no_longer_has(self):
         draft, ref = self.new(items=ITEMS)
@@ -92,9 +101,8 @@ class TestFinalize(DescribeBase):
         draft, ref = self.new(items=ITEMS, period="2026-12", invoice_date="2026-12-31")
         number = self.finalize(draft, ref)["invoice_number"]
         self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
-            line("Customer", NAMED),
-            line("Invoice", f"{number} (number already assigned), December 2026"),
-            line("Total", TOTAL)])
+            line("From", SENDER), line("Customer", NAMED),
+            line("Invoice", f"{number} (number already assigned), December 2026, {TOTAL}")])
         self.assertEqual(self.finalize(draft, ref)["invoice_number"], number)   # as the tool does
 
     def test_no_line_for_an_issued_draft_under_another_reference(self):
@@ -110,23 +118,107 @@ class TestFinalize(DescribeBase):
                 raise RuntimeError("stopped after the claim")
         with mock.patch.object(finalize, "_STEP_HOOK", stop):
             self.fails("invoice_finalize", self.args(draft, ref))
-        [claim] = store.listdir("finalizing")
+        [claim] = store.listdir("finalizing/example")
+        self.ok("invoice_company_set", {"company": "example", "fields": {"name": "Renamed B.V."}})
         before = self.files()
         lines = self.describe("invoice_finalize", self.args(draft, ref))
-        self.assertEqual(lines[1], line("Invoice", f"{claim[:-5]} (number already assigned)"))
+        self.assertEqual(lines, [               # the sender as the claim froze it
+            line("From", SENDER), line("Customer", NAMED),
+            line("Invoice", f"{claim[:-5]} (number already assigned), {TOTAL}")])
         self.assertEqual(self.files(), before)
+
+    def test_an_open_claim_of_another_company_is_described(self):
+        self.setup_second()
+        draft, ref = self.new(items=ITEMS, company="second")
+        with mock.patch.object(finalize, "_STEP_HOOK", side_effect=RuntimeError("stopped")):
+            self.fails("invoice_finalize", self.args(draft, ref))
+        [claim] = store.listdir("finalizing/second")
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
+            line("From", SECOND), line("Customer", NAMED),
+            line("Invoice", f"{claim[:-5]} (number already assigned), {TOTAL}")])
 
     def test_no_line_without_a_company(self):
         draft, ref = self.new(items=ITEMS)
-        store.delete("company.json")
+        store.delete("companies/example.json")
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [])
+
+    def test_the_sender_is_the_drafts_company(self):
+        self.setup_second(currency="USD", locale="en-US")
+        draft, ref = self.new(items=ITEMS, company="second")
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
+            line("From", SECOND), line("Customer", NAMED), line("Total", "$10,596.99")])
+
+    def test_a_switched_draft_shows_its_new_sender(self):
+        self.setup_second()
+        draft, old = self.new(items=ITEMS, company="example")
+        ref = self.switch(draft, "second")
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
+            line("From", SECOND), line("Customer", NAMED), line("Total", TOTAL)])
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, old)), [])
+
+    def test_no_line_for_the_old_reference_after_a_switch_between_twins(self):
+        self.setup_company("twin")
+        draft, old = self.new(items=ITEMS, company="example")
+        ref = self.switch(draft, "twin")
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, old)), [])
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref))[0],
+                         line("From", "Example Holding B.V. (twin)"))
+
+    def test_the_other_companys_invoice_of_the_same_number_is_not_described(self):
+        self.setup_second()
+        licence = [{"description": "Licence", "qty": "1", "unit_price": "500.00"}]
+        issued = {}
+        for cid, items in (("example", ITEMS), ("second", licence)):
+            issued[cid] = self.new(items=items, company=cid, invoice_date="2026-12-31",
+                                   **{"from": "none"})
+            self.assertEqual(self.finalize(*issued[cid])["invoice_number"], "INV-2026-0001")
+        for cid, sender, total in (("example", SENDER, TOTAL), ("second", SECOND, "€ 605,00")):
+            self.assertEqual(self.describe("invoice_finalize", self.args(*issued[cid])), [
+                line("From", sender), line("Customer", NAMED),
+                line("Invoice", f"INV-2026-0001 (number already assigned), {total}")])
+
+    def test_an_issued_invoice_shows_the_name_it_was_issued_under(self):
+        draft, ref = self.new(items=ITEMS)
+        self.finalize(draft, ref)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"name": "Renamed B.V."}})
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref))[0],
+                         line("From", SENDER))
+
+    def test_the_company_id_of_an_issued_invoice_is_its_folders(self):
+        draft, ref = self.new(items=ITEMS)
+        number = self.finalize(draft, ref)["invoice_number"]
+        path = f"invoices/example/{number}.json"
+        record = store.read_json(path)
+        del record["company_id"]                # as a record moved in by hand may be
+        for inside in ("second", None):         # None: a record moved in without one
+            record["content"]["company"].pop("id", None)
+            if inside:
+                record["content"]["company"]["id"] = inside
+            store.write_json(path, record)
+            ref = finalize.invoice.compute_ref(record["content"])
+            self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref))[0],
+                             line("From", SENDER), inside)
+        store.write_json(path, {**record, "company_id": "second"})
         self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [])
 
 
 class TestDiscard(DescribeBase):
-    def test_the_customer_the_period_and_the_total_of_the_draft(self):
+    def test_the_sender_the_customer_the_period_and_the_total_of_the_draft(self):
         draft, _ = self.new(items=ITEMS, period="2026-12")
         self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [
-            line("Customer", NAMED), line("Period", "December 2026"), line("Total", TOTAL)])
+            line("From", SENDER), line("Customer", NAMED),
+            line("Total", f"December 2026, {TOTAL}")])
+
+    def test_a_draft_with_no_period_still_shows_its_total(self):
+        draft, _ = self.new(items=ITEMS)
+        self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [
+            line("From", SENDER), line("Customer", NAMED), line("Total", TOTAL)])
+
+    def test_the_sender_is_the_drafts_company(self):
+        self.setup_second(currency="USD", locale="en-US")
+        draft, _ = self.new(items=ITEMS, company="second")
+        self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [
+            line("From", SECOND), line("Customer", NAMED), line("Total", "$10,596.99")])
 
     def test_no_line_for_a_draft_that_does_not_exist(self):
         self.assertEqual(self.describe("invoice_discard", {"draft_id": "ZZZZ"}), [])
@@ -138,7 +230,7 @@ class TestDiscard(DescribeBase):
 
     def test_no_line_without_a_company(self):
         draft, _ = self.new(items=ITEMS)
-        store.delete("company.json")
+        store.delete("companies/example.json")
         self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [])
         self.fails("invoice_discard", {"draft_id": draft})
 
@@ -149,7 +241,7 @@ class TestCustomerRemove(DescribeBase):
             line("Customer", NAMED), line("Invoices", "none issued")])
 
     def test_the_issued_invoices_are_counted_with_the_latest_date(self):
-        store.write_json(f"invoices/{LEGACY['invoice_number']}.json", LEGACY)
+        store.write_json(f"invoices/example/{LEGACY['invoice_number']}.json", LEGACY)
         draft, ref = self.new(items=ITEMS, invoice_date="2026-12-31", **{"from": "none"})
         number = self.finalize(draft, ref)["invoice_number"]
         self.setup_customer("globex", name="Globex N.V.")
@@ -160,9 +252,31 @@ class TestCustomerRemove(DescribeBase):
         self.assertEqual(self.describe("invoice_customer_remove", {"customer": "globex"}), [
             line("Customer", "Globex N.V. (globex)"), line("Invoices", "none issued")])
 
+    def test_the_invoices_of_every_company_are_counted(self):
+        self.setup_second()
+        for cid, date in (("example", "2026-10-31"), ("second", "2026-11-30")):
+            draft, ref = self.new(items=ITEMS, company=cid, invoice_date=date, **{"from": "none"})
+            self.assertEqual(self.finalize(draft, ref)["invoice_number"], "INV-2026-0001")
+        self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [
+            line("Customer", NAMED), line("Invoices", "2 issued, the latest dated 2026-11-30")])
+
+    def test_an_invoice_whose_claim_is_still_open_is_counted_once(self):
+        draft, ref = self.new(items=ITEMS, invoice_date="2026-12-31")
+
+        def stop(step):
+            if step == "draft_deleted":
+                raise RuntimeError("stopped before the claim was deleted")
+        with mock.patch.object(finalize, "_STEP_HOOK", stop):
+            self.fails("invoice_finalize", self.args(draft, ref))
+        self.assertEqual(store.listdir("drafts"), [])
+        for records in (finalize.ledger.invoices(), finalize.ledger.claims()):
+            self.assertEqual([r["content"]["customer_id"] for r in records], ["acme"])
+        self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [
+            line("Customer", NAMED), line("Invoices", "1 issued, the latest dated 2026-12-31")])
+
     def test_an_invoice_with_no_date_is_counted_without_one(self):
         undated = {k: v for k, v in LEGACY.items() if k != "invoice_date"}
-        store.write_json(f"invoices/{LEGACY['invoice_number']}.json", undated)
+        store.write_json(f"invoices/example/{LEGACY['invoice_number']}.json", undated)
         self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"})[1],
                          line("Invoices", "1 issued"))
 
@@ -189,6 +303,21 @@ class TestAnswer(DescribeBase):
         self.assertEqual(len(named["value"]), 120)
         self.assertTrue(named["value"].startswith("AAAA"))
         self.assertTrue(named["value"].endswith("… (acme)"), named)
+
+    def test_a_long_company_name_is_cut_and_the_id_stays(self):
+        self.setup_second(name="B" * 300)
+        draft, _ = self.new(items=ITEMS, company="second")
+        named = self.describe("invoice_discard", {"draft_id": draft})[0]
+        self.assertEqual(named, line("From", "B" * 110 + "… (second)"))
+
+    def test_no_line_for_a_company_record_that_carries_another_id(self):
+        self.setup_second()
+        draft, ref = self.new(items=ITEMS, company="example")
+        record = store.read_json("companies/example.json")
+        for other in ("second", "", None):
+            store.write_json("companies/example.json", {**record, "id": other})
+            self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [], other)
+            self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [], other)
 
     def test_no_line_for_an_id_this_plugin_would_not_store(self):
         record = store.read_json("customers/acme.json")
@@ -222,10 +351,10 @@ class TestAnswer(DescribeBase):
         self.assertEqual(self.describe("invoice_discard", {"draft_id": draft}), [])
         store.delete(f"drafts/{draft}.json")
         for date in ("2026-11\u202e-28", "2" * 200):
-            store.write_json("invoices/N1.json", {**LEGACY, "invoice_number": "N1",
-                                                  "invoice_date": date})
+            store.write_json("invoices/example/N1.json", {**LEGACY, "invoice_number": "N1",
+                                                          "invoice_date": date})
             self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [])
-            store.delete("invoices/N1.json")
+            store.delete("invoices/example/N1.json")
         self.assertEqual(len(self.describe("invoice_customer_remove", {"customer": "acme"})), 2)
 
     def test_a_character_casa_would_spell_out_is_left_out(self):
@@ -276,7 +405,7 @@ class TestAnswer(DescribeBase):
     def test_it_takes_no_write_lock(self):
         draft, _ = self.new(items=ITEMS)
         with store.write_lock(), mock.patch.object(store, "LOCK_WAIT_S", 0.0):
-            self.assertEqual(len(self.describe("invoice_discard", {"draft_id": draft})), 2)
+            self.assertEqual(len(self.describe("invoice_discard", {"draft_id": draft})), 3)
 
 
 if __name__ == "__main__":

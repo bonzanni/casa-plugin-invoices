@@ -1,8 +1,9 @@
 # server/numbering.py
 """Invoice number pattern: render, parse, and the next-number rule (spec 5.3).
 
-Pure: no file access. The caller passes every number already issued (from
-``invoices/`` and ``finalizing/``) and the company's ``numbering`` floor.
+Pure: no file access. The caller passes every number the company already issued
+(from its own folders under ``invoices/`` and ``finalizing/``) and the company's
+``numbering`` floor.
 
 A pattern holds ``{YYYY}`` and ``{seq:N}`` (N = 1..9, zero padding) exactly
 once each; every other character is literal text. For a fixed year the number

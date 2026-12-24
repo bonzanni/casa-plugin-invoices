@@ -18,7 +18,7 @@ from model import ValidationError
 DRAFT_ID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 DRAFT_ID_LEN = 4
 ITEM_FIELDS = ("unit_price", "qty", "description", "detail")
-SET_FIELDS = ("invoice_date", "period", "notes", "vat_rate")
+SET_FIELDS = ("invoice_date", "period", "notes", "vat_rate", "company")
 
 _OP_KEYS = {
     "change_item": {"op", "id", "field", "value"},
@@ -100,11 +100,16 @@ def _same_customer(customer: dict, customer_id, what: str) -> None:
 
 def new_draft(customer: dict, company: dict, source: dict | None, *,
               period: str | None, invoice_date: str | None, items: list | None,
-              existing_ids: frozenset[str] = frozenset()) -> dict:
-    """A new draft for `customer`, from scratch (`items`) or copied from `source`.
+              existing_ids: frozenset[str] = frozenset(),
+              source_company: str | None = None,
+              source_currency: str | None = None) -> dict:
+    """A new draft from `company` for `customer`, from scratch (`items`) or
+    copied from `source`.
 
     With both, `items` are the lines and `source` still gives the period and
     `source_invoice`. `existing_ids` are the draft ids already in use.
+    `source_company` and `source_currency` are the id and the currency of the
+    company that issued `source`; its lines are not copied into another currency.
     """
     currency = company["currency"]
     if source is not None:
@@ -113,6 +118,10 @@ def new_draft(customer: dict, company: dict, source: dict | None, *,
     if items is not None:
         line_items = _normalize_items(items, currency)
     elif source is not None:
+        if source_currency is not None and source_currency != currency:
+            raise ValidationError(
+                f"invoice {source.get('invoice_number')} is in {source_currency} and "
+                f"{company['name']} invoices in {currency}; give the items")
         line_items = _normalize_items(copy.deepcopy(_source_field(source, "line_items") or []),
                                       currency)
     else:
@@ -140,6 +149,7 @@ def new_draft(customer: dict, company: dict, source: dict | None, *,
 
     draft = {
         "draft_id": draft_id,
+        "company_id": company["id"],
         "customer_id": customer["id"],
         "invoice_date": invoice_date,
         "due_date": model.add_days(invoice_date, _terms(company, customer)),
@@ -148,6 +158,7 @@ def new_draft(customer: dict, company: dict, source: dict | None, *,
         "vat_rate": vat_rate,
         "notes": None,
         "source_invoice": source.get("invoice_number") if source is not None else None,
+        "source_company": source_company if source is not None else None,
     }
     _check_not_negative(draft, currency)
     return draft
@@ -163,7 +174,20 @@ def _find(items: list[dict], iid) -> int:
     raise ValidationError(f"line item {iid}: no such item (the draft has {known})")
 
 
-def _apply_one(d: dict, op, company: dict, customer: dict) -> None:
+def _switch_company(d: dict, company: dict, new: dict, customer: dict) -> None:
+    """Send the draft from `new` instead of `company`; only the due date follows."""
+    if new["id"] == d["company_id"]:
+        return
+    if new["currency"] != company["currency"]:
+        raise ValidationError(
+            f"company: {new['name']} invoices in {new['currency']} and this draft "
+            f"is in {company['currency']}; start a new draft")
+    d["company_id"] = new["id"]
+    d["due_date"] = model.add_days(d["invoice_date"], _terms(new, customer))
+
+
+def _apply_one(d: dict, op, customer: dict, load_company) -> None:
+    company = load_company(d["company_id"])
     currency = company["currency"]
     kind = op.get("op") if isinstance(op, dict) else None
     if not isinstance(kind, str) or kind not in _OP_KEYS:
@@ -213,18 +237,23 @@ def _apply_one(d: dict, op, company: dict, customer: dict) -> None:
                 d["notes"] = model.check_text(value.strip(), "notes") or None
         elif field == "vat_rate":
             d["vat_rate"] = model.canonical_rate(value)
+        elif field == "company":
+            _switch_company(d, company, load_company(value), customer)
         else:
             raise ValidationError(f"set field {field!r}: use {', '.join(SET_FIELDS)}")
 
 
-def apply_edits(draft: dict, ops: list[dict], company: dict, customer: dict) -> dict:
-    """The draft with every operation applied, or ValidationError and no change."""
+def apply_edits(draft: dict, ops: list[dict], customer: dict, load_company) -> dict:
+    """The draft with every operation applied, or ValidationError and no change.
+
+    `load_company(company_id)` returns a company, or raises ValidationError.
+    """
     if not isinstance(ops, list) or not ops:
         raise ValidationError("operations: expected a non-empty list")
     d = copy.deepcopy(draft)
     for op in ops:
-        _apply_one(d, op, company, customer)
-    _check_not_negative(d, company["currency"])
+        _apply_one(d, op, customer, load_company)
+    _check_not_negative(d, load_company(d["company_id"])["currency"])
     return d
 
 
@@ -234,6 +263,9 @@ def frozen_content(draft: dict, company: dict, customer: dict, template: str) ->
     """Everything that goes on the PDF, plus the resolved email template
     (`email_template.load`) the email is rendered from; the Ref is its hash."""
     _same_customer(customer, draft["customer_id"], f"draft {draft.get('draft_id')}")
+    if company["id"] != draft["company_id"]:
+        raise ValidationError(f"draft {draft.get('draft_id')} is from company "
+                              f"{draft['company_id']}, not {company['id']}")
     content = {
         "company": {k: v for k, v in company.items() if k != "numbering"},
         "customer": {k: v for k, v in customer.items() if k != "email_template"},
@@ -245,6 +277,7 @@ def frozen_content(draft: dict, company: dict, customer: dict, template: str) ->
         "vat_rate": draft["vat_rate"],
         "notes": draft.get("notes"),
         "source_invoice": draft.get("source_invoice"),
+        "source_company": draft.get("source_company"),
         "email_template": template,
     }
     content = copy.deepcopy(content)
@@ -293,12 +326,16 @@ def render_summary(draft: dict, content: dict, ref: str) -> str:
             - model.parse_date(content["invoice_date"])).days
     out = [
         title + "**",
+        f"From: {_md(company['name'])} ({draft['company_id']})",
         f"Invoice date: {model.format_date(content['invoice_date'], locale)}"
         f" · Due: {model.format_date(content['due_date'], locale)}"
         f" ({days} day{'' if days == 1 else 's'})",
     ]
     if content.get("source_invoice"):
-        out.append(f"Copied from: {_md(content['source_invoice'])}")
+        copied = f"Copied from: {_md(content['source_invoice'])}"
+        if content.get("source_company") and content["source_company"] != draft["company_id"]:
+            copied += f" ({content['source_company']})"
+        out.append(copied)
     if content.get("notes"):
         out.append(f"Notes: {_md(content['notes'])}")
     out += ["", _table_row("Item", "Qty", "Unit price", "Amount"), "|:---|---:|---:|---:|"]

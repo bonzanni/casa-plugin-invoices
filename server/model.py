@@ -53,7 +53,7 @@ _COMPANY_TEXT = ("name", "country", "vat_id", "registration_id", "vat_label",
                  "registration_label", "email", "iban", "bic", "bank", "tax_name")
 _COMPANY_REQUIRED = ("name", "address_lines", "country", "iban", "bank")
 _COMPANY_FIELDS = set(_COMPANY_TEXT) | {
-    "address_lines", "payment_terms_days", "default_vat_rate", "currency",
+    "id", "address_lines", "payment_terms_days", "default_vat_rate", "currency",
     "locale", "timezone", "numbering"}
 _CUSTOMER_TEXT = ("name", "country", "vat_id", "registration_id", "vat_note")
 _CUSTOMER_REQUIRED = ("id", "name", "address_lines", "country")
@@ -146,9 +146,22 @@ def _require(rec: dict, fields, kind: str) -> None:
             raise ValidationError(f"{kind} {f}: is required")
 
 
-def merge_company(current: dict | None, patch: dict) -> dict:
-    """`current` (or the defaults) updated by `patch`, then validated."""
+def merge_company(current: dict | None, patch: dict, company_id: str) -> dict:
+    """`current` (or the defaults) updated by `patch`, then validated, as company `company_id`."""
     c = _apply(current, patch, COMPANY_DEFAULTS, _COMPANY_FIELDS, "company")
+    if patch.get("id") not in (None, company_id):
+        raise ValidationError(f"company id: cannot be changed (this is company {company_id!r})")
+    # Cleared numbering would come back as the defaults and reissue used numbers.
+    if "numbering" in patch and patch["numbering"] is None:
+        raise ValidationError(
+            "numbering: cannot be cleared; set pattern, next_seq or last_invoice_number")
+    # Without its year the starting number no longer counts, with the same result.
+    numbering = patch.get("numbering")
+    if (isinstance(numbering, dict) and "seq_year" in numbering and numbering["seq_year"] is None
+            and current is not None and current["numbering"]["seq_year"] is not None):
+        raise ValidationError("numbering.seq_year: cannot be cleared; "
+                              "set last_invoice_number or next_seq with its year")
+    c["id"] = company_id
     # Fields the defaults supply are re-filled if a patch cleared them.
     for k, v in COMPANY_DEFAULTS.items():
         c.setdefault(k, copy.deepcopy(v))
@@ -163,6 +176,9 @@ def check_new_tax_name(value) -> None:
 
 
 def validate_company(c: dict) -> dict:
+    if not is_company_id(c.get("id")):
+        raise ValidationError(
+            "company id: use 1-40 lowercase letters, digits or '-', starting with a letter or digit")
     _require(c, _COMPANY_REQUIRED, "company")
     for f in _COMPANY_TEXT:
         if f in c:
@@ -196,6 +212,11 @@ def validate_company(c: dict) -> dict:
 def is_customer_id(value) -> bool:
     """True for an id `validate_customer` accepts: the only ids a tool stores."""
     return isinstance(value, str) and bool(_CUSTOMER_ID.match(value))
+
+
+def is_company_id(value) -> bool:
+    """A company id follows the customer id rule."""
+    return is_customer_id(value)
 
 
 def merge_customer(current: dict | None, patch: dict) -> dict:

@@ -31,14 +31,14 @@ class TestCompany(unittest.TestCase):
     def test_company_requires_core_fields(self):
         patch = {k: v for k, v in COMPANY.items() if k != "iban"}
         with self.assertRaises(ValidationError) as cm:
-            model.merge_company(None, patch)
+            model.merge_company(None, patch, "example")
         self.assertIn("iban", str(cm.exception))
         with self.assertRaises(ValidationError) as cm:
-            model.merge_company(None, {**COMPANY, "address_lines": []})
+            model.merge_company(None, {**COMPANY, "address_lines": []}, "example")
         self.assertIn("address_lines", str(cm.exception))
 
     def test_company_defaults_applied(self):
-        c = model.merge_company(None, COMPANY)
+        c = model.merge_company(None, COMPANY, "example")
         self.assertEqual(c["locale"], "nl-NL")
         self.assertEqual(c["timezone"], "Europe/Amsterdam")
         self.assertEqual(c["numbering"],
@@ -48,8 +48,8 @@ class TestCompany(unittest.TestCase):
         self.assertEqual(model.COMPANY_DEFAULTS["numbering"]["next_seq"], 1)
 
     def test_company_partial_update_keeps_other_fields(self):
-        c = model.merge_company(None, {**COMPANY, "vat_id": "NL001234567B01"})
-        c2 = model.merge_company(c, {"bank": "ING", "numbering": {"next_seq": 7}})
+        c = model.merge_company(None, {**COMPANY, "vat_id": "NL001234567B01"}, "example")
+        c2 = model.merge_company(c, {"bank": "ING", "numbering": {"next_seq": 7}}, "example")
         self.assertEqual(c2["bank"], "ING")
         self.assertEqual(c2["iban"], COMPANY["iban"])
         self.assertEqual(c2["vat_id"], "NL001234567B01")
@@ -67,8 +67,65 @@ class TestCompany(unittest.TestCase):
             ({"colour": "red"}, "colour"),
         ]:
             with self.assertRaises(ValidationError, msg=patch) as cm:
-                model.merge_company(None, {**COMPANY, **patch})
+                model.merge_company(None, {**COMPANY, **patch}, "example")
             self.assertIn(field, str(cm.exception))
+
+    def test_a_company_carries_its_id(self):
+        c = model.merge_company(None, COMPANY, "example")
+        self.assertEqual(c["id"], "example")
+
+    def test_a_company_id_follows_the_customer_id_rule(self):
+        for bad in ("Example", "a/b", "..", "", "-a", "a" * 41, None):
+            with self.assertRaisesRegex(model.ValidationError, "company id"):
+                model.merge_company(None, COMPANY, bad)
+
+    def test_the_id_in_the_fields_must_be_the_companys(self):
+        with self.assertRaisesRegex(model.ValidationError, "company id"):
+            model.merge_company(None, {**COMPANY, "id": "other"}, "example")
+
+    def test_numbering_cannot_be_cleared(self):
+        c = model.merge_company(None, COMPANY, "example")
+        c["numbering"].update(next_seq=42, seq_year=2026)
+        with self.assertRaisesRegex(model.ValidationError, "numbering"):
+            model.merge_company(c, {"numbering": None}, "example")
+
+    def test_a_stored_starting_year_cannot_be_cleared(self):
+        c = model.merge_company(None, COMPANY, "example")
+        c["numbering"].update(next_seq=42, seq_year=2026)
+        for patch in ({"seq_year": None}, {"next_seq": 50, "seq_year": None},
+                      {**c["numbering"], "seq_year": None}):
+            with self.assertRaises(ValidationError) as cm:
+                model.merge_company(c, {"numbering": patch}, "example")
+            self.assertEqual(str(cm.exception), "numbering.seq_year: cannot be cleared; "
+                                                "set last_invoice_number or next_seq with its year")
+
+    def test_a_starting_year_that_is_not_set_may_be_repeated_and_a_set_one_changed(self):
+        fresh = model.merge_company(None, {**COMPANY, "numbering": {"seq_year": None}}, "example")
+        self.assertIsNone(fresh["numbering"]["seq_year"])
+        self.assertEqual(model.merge_company(fresh, fresh, "example"), fresh)
+        c = model.merge_company(fresh, {"numbering": {"next_seq": 42, "seq_year": 2026}}, "example")
+        self.assertEqual(model.merge_company(c, c, "example"), c)
+        c = model.merge_company(c, {"numbering": {"next_seq": 1, "seq_year": 2027}}, "example")
+        self.assertEqual((c["numbering"]["next_seq"], c["numbering"]["seq_year"]), (1, 2027))
+
+    def test_the_asked_id_replaces_a_stored_one(self):
+        c = model.merge_company(None, COMPANY, "example")
+        self.assertEqual(model.merge_company({**c, "id": "other"}, {}, "example")["id"], "example")
+
+    def test_a_company_without_an_id_is_invalid(self):
+        c = model.merge_company(None, COMPANY, "example")
+        del c["id"]
+        with self.assertRaisesRegex(model.ValidationError, "company id"):
+            model.validate_company(c)
+
+    def test_a_patch_may_repeat_or_omit_the_id(self):
+        for given in ("example", None):
+            c = model.merge_company(None, {**COMPANY, "id": given}, "example")
+            self.assertEqual(c["id"], "example")
+
+    def test_a_new_company_cannot_clear_numbering(self):
+        with self.assertRaisesRegex(model.ValidationError, "numbering"):
+            model.merge_company(None, {**COMPANY, "numbering": None}, "example")
 
 
 class TestCustomer(unittest.TestCase):
@@ -113,7 +170,7 @@ class TestText(unittest.TestCase):
         self.assertIn("'Ł'", str(cm.exception))
         self.assertIn("name", str(cm.exception))
         with self.assertRaises(ValidationError):
-            model.merge_company(None, {**COMPANY, "address_lines": ["ul. Łódź 1"]})
+            model.merge_company(None, {**COMPANY, "address_lines": ["ul. Łódź 1"]}, "example")
 
     def test_euro_sign_allowed(self):
         self.assertEqual(model.check_text("Fee €", "description"), "Fee €")
@@ -269,7 +326,7 @@ class TestReviewFixes(unittest.TestCase):
             self.assertEqual(model.canonical_rate(raw), want, raw)
         with self.assertRaises(ValidationError):
             model.canonical_rate("101")
-        c = model.merge_company(None, {**COMPANY, "default_vat_rate": "+021.0"})
+        c = model.merge_company(None, {**COMPANY, "default_vat_rate": "+021.0"}, "example")
         self.assertEqual(c["default_vat_rate"], "21")
         cu = model.merge_customer(None, {**CUSTOMER, "vat_rate": "09.00"})
         self.assertEqual(cu["vat_rate"], "9")

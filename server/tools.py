@@ -1,5 +1,5 @@
 # server/tools.py
-"""The MCP tools (the 14 of spec 5.4, and `describe_call` for Casa's approval
+"""The MCP tools (the 15 for the agent, and `describe_call` for Casa's approval
 cards): schemas and handlers, registered into
 `invoices_server.TOOLS`. A handler returns text or a dict (sent as JSON) and
 raises for errors; the dispatcher holds the write lock around every tool
@@ -17,6 +17,7 @@ import finalize
 import invoice
 import invoice_pdf
 import invoices_server
+import ledger
 import model
 import numbering
 import store
@@ -25,7 +26,7 @@ from model import ValidationError
 PLUGIN_ROOT = str(pathlib.Path(__file__).resolve().parents[1])
 OUTBOX_ENV = "CASA_PLUGIN_OUTBOX_DIR"
 DEFAULT_OUTBOX = "/data/plugin-outbox"
-SETUP_FIRST = "Set up the company first (invoice_company_set)"
+SETUP_FIRST = "Set up a company first (invoice_company_set)"
 
 invoices_server.USER_ERRORS[:] = [ValidationError, store.StoreError,
                                   finalize.RefMismatch, finalize.PublishError]
@@ -33,7 +34,7 @@ invoices_server.USER_ERRORS[:] = [ValidationError, store.StoreError,
 
 def tool(name: str, description: str, properties: dict | None = None,
          required: tuple = (), *, writes: bool = False, setup: bool = True):
-    """Register the decorated handler. `setup=True`: refuse until company.json exists."""
+    """Register the decorated handler. `setup=True`: refuse until a company exists."""
     schema = {"type": "object", "properties": properties or {},
               "required": list(required), "additionalProperties": False}
 
@@ -42,7 +43,7 @@ def tool(name: str, description: str, properties: dict | None = None,
             for key in required:
                 if args.get(key) is None:
                     raise ValidationError(f"{key}: is required")
-            if setup and not store.exists("company.json"):
+            if setup and not ledger.company_ids():
                 raise ValidationError(SETUP_FIRST)
             return fn(args)
         invoices_server.TOOLS[name] = {"description": description, "schema": schema,
@@ -54,17 +55,26 @@ def tool(name: str, description: str, properties: dict | None = None,
 # ---------------------------------------------------------------- helpers
 
 def _key(value, what: str) -> str:
-    """A file-name key (customer id, draft id, invoice number) or ValidationError."""
+    """A file-name key (customer id, draft id) or ValidationError."""
     if not isinstance(value, str) or not value or "/" in value or value.startswith("."):
         raise ValidationError(f"{what}: {value!r} is not valid")
     return value
 
 
-def _company() -> dict:
-    company = store.read_json("company.json")
-    if company is None:
+def _company(company_id) -> dict:
+    return ledger.company(company_id)
+
+
+def _the_company(arg) -> dict:
+    """The company named by `arg`; without one, the only company there is."""
+    if arg is not None:
+        return _company(arg)
+    ids = ledger.company_ids()
+    if not ids:
         raise ValidationError(SETUP_FIRST)
-    return company
+    if len(ids) > 1:
+        raise ValidationError(f"company: say which one ({', '.join(ids)})")
+    return _company(ids[0])
 
 
 def _customer(cid) -> dict:
@@ -96,9 +106,10 @@ def _field(rec: dict, key: str):
     return content.get(key) if isinstance(content, dict) else None
 
 
-def _issued_numbers() -> list[str]:
-    return [n[:-5] for sub in ("invoices", "finalizing") for n in store.listdir(sub)
-            if n.endswith(".json") and not n.startswith(".")]
+def _issue_order(rec: dict) -> tuple:
+    """Sorts issued invoices, the last one last. Two companies' numbers say nothing
+    about which came later; the moment of finalize does."""
+    return _field(rec, "invoice_date") or "", rec.get("finalized_at") or "", rec["invoice_number"]
 
 
 def _content(draft: dict, company: dict, customer: dict) -> dict:
@@ -121,13 +132,21 @@ def _this_year(company: dict) -> int:
 
 # ---------------------------------------------------------------- company
 
-@tool("invoice_company_get", "Show the sender (company) profile used on every invoice.",
-      setup=False)
+COMPANY_ARG = {"company": {"type": "string", "description": "Company id, e.g. example."}}
+
+
+@tool("invoice_company_list", "List the sender companies (id, name).", setup=False)
+def company_list(args):
+    return {"companies": [{"id": c["id"], "name": c["name"]} for c in ledger.companies()]}
+
+
+@tool("invoice_company_get",
+      "Show the profile of a sender company, as used on its invoices. company may be left "
+      "out while there is only one.", COMPANY_ARG, setup=False)
 def company_get(args):
-    company = store.read_json("company.json")
-    if company is None:
+    if args.get("company") is None and not ledger.company_ids():
         return f"No company is set up yet. {SETUP_FIRST}."
-    return company
+    return _the_company(args.get("company"))
 
 
 def _year_of(pattern: str, number: str) -> tuple[int, int]:
@@ -141,8 +160,10 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
 
 
 @tool("invoice_company_set",
-      "Create or update the sender profile (partial update: only the fields given "
-      "change; null clears an optional field). Fields: name, address_lines[], country, "
+      "Create or update a sender company (partial update: only the fields given "
+      "change; null clears an optional field). company is its id, a slug such as "
+      "\"example\": each company has its own id and its own invoice number series, and "
+      "a new id creates a new company. Fields: name, address_lines[], country, "
       "vat_id, vat_label, registration_id, registration_label, email, iban, bic, bank, "
       "payment_terms_days, default_vat_rate (\"21\"), tax_name, currency, locale "
       "(nl-NL, de-DE, en-GB, en-US), timezone, numbering {pattern (\"INV-{YYYY}-{seq:4}\"), "
@@ -150,15 +171,18 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
       "in the series and pass it as last_invoice_number; numbering then continues after it. "
       "Changing numbering.pattern continues the current series at its next number unless "
       "next_seq is given too.",
-      {"fields": {"type": "object", "description": "Company fields to set."},
+      {**COMPANY_ARG, "fields": {"type": "object", "description": "Company fields to set."},
        "last_invoice_number": {"type": "string",
                                "description": "Last number already issued, e.g. INV-2026-0041."}},
-      ("fields",), writes=True, setup=False)
+      ("company", "fields"), writes=True, setup=False)
 def company_set(args):
-    fields = args["fields"]
+    cid, fields = args["company"], args["fields"]
+    if not model.is_company_id(cid):
+        raise ValidationError(f"company: {cid!r} is not a company id "
+                              "(1-40 lowercase letters, digits or '-')")
     if not isinstance(fields, dict):
         raise ValidationError("fields: expected an object")
-    current = store.read_json("company.json")
+    current = store.read_json(f"companies/{cid}.json")
     model.check_new_tax_name(fields.get("tax_name"))
     num_patch = fields.get("numbering") or {}
     if not isinstance(num_patch, dict):
@@ -166,7 +190,7 @@ def company_set(args):
     if "pattern" in num_patch:
         numbering.validate_pattern(num_patch["pattern"])
         numbering.check_new_pattern_length(num_patch["pattern"])
-    company = model.merge_company(current, fields)
+    company = model.merge_company(current, fields, cid)
     n = company["numbering"]
     year = _this_year(company)
     old_pattern = (current or model.COMPANY_DEFAULTS)["numbering"]["pattern"]
@@ -181,7 +205,7 @@ def company_set(args):
         n["seq_year"] = year                # a bare next_seq is for this year
     if n["pattern"] != old_pattern and "next_seq" not in num_patch:
         # Ruling R5: carry the series forward from the old pattern's next number.
-        _number, seq = numbering.next_number(old_pattern, year, _issued_numbers(),
+        _number, seq = numbering.next_number(old_pattern, year, ledger.numbers(cid),
                                              (current or model.COMPANY_DEFAULTS)["numbering"])
         n["next_seq"], n["seq_year"] = seq, year
     last = args.get("last_invoice_number")
@@ -191,8 +215,8 @@ def company_set(args):
         n["seq_year"], seq = _year_of(n["pattern"], last.strip())
         n["next_seq"] = seq + 1
     company = model.validate_company(company)
-    store.write_json("company.json", company)
-    next_number, _ = numbering.next_number(n["pattern"], year, _issued_numbers(), n)
+    store.write_json(f"companies/{cid}.json", company)
+    next_number, _ = numbering.next_number(n["pattern"], year, ledger.numbers(cid), n)
     return {"company": company, "next_invoice_number": next_number}
 
 
@@ -260,41 +284,78 @@ ITEM_SCHEMA = {
 }
 
 
-def _source(cid: str, choice) -> dict | None:
-    mine = [r for r in _records("invoices") if _field(r, "customer_id") == cid]
-    if choice is None:
-        choice = "last" if mine else "none"
-    if choice == "none":
-        return None
-    if choice == "last":
-        if not mine:
+def _draft_company(draft: dict) -> dict:
+    return _company(draft["company_id"])
+
+
+def _issued(ref) -> dict:
+    return ledger.read("invoices", *ledger.resolve(ref))
+
+
+def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]:
+    if choice not in (None, "last", "none"):
+        source = _issued(choice)
+        return _company(source["company_id"] if company_id is None else company_id), source
+
+    mine = [r for r in ledger.invoices() if _field(r, "customer_id") == cid]
+
+    if company_id is None:
+        senders = sorted({r["company_id"] for r in mine})
+        if len(senders) > 1:
+            last = max(mine, key=_issue_order)
+            sender = last["company_id"]
             raise ValidationError(
-                f"customer {cid} has no previous invoice; give items (from: \"none\")")
-        return max(mine, key=lambda r: (_field(r, "invoice_date") or "", r["invoice_number"]))
-    rec = store.read_json(f"invoices/{_key(choice, 'from')}.json")
-    if rec is None:
-        raise ValidationError(f"from: no invoice {choice}")
-    return rec                          # new_draft refuses another customer's invoice
+                f"company: {cid} was invoiced by {', '.join(senders)}; the last invoice "
+                f"({sender}/{last['invoice_number']}) was from {sender}. Say which company sends this one.")
+        if not senders:
+            senders = ledger.company_ids()
+            if len(senders) > 1:
+                raise ValidationError(f"company: say which company sends this one ({', '.join(senders)})")
+        company_id = senders[0]
+
+    company = _company(company_id)
+    if choice == "none":
+        return company, None
+    if not mine:
+        if choice == "last":
+            raise ValidationError(
+                f'customer {cid} has no previous invoice; give items (from: "none")')
+        return company, None
+    own = [r for r in mine if r["company_id"] == company_id]
+    return company, max(own or mine, key=_issue_order)
 
 
 @tool("invoice_new",
       "Start a draft for a customer and return its summary (show it verbatim). "
-      "from: \"last\" (default when the customer has a previous invoice: copies its lines "
-      "and moves the period one month on), an invoice number to copy, or \"none\" (then "
+      "company: sender company id. from: \"last\" (default when the customer has a previous "
+      "invoice: copies the lines of the sender's last invoice for this customer, or of the "
+      "customer's latest when that sender has none, and moves the period one month on), <number> or "
+      "<company>/<number> to copy, or \"none\" (then "
       "items are required). items replace the copied lines. period: \"2026-11\" or "
       "\"November 2026\". invoice_date: YYYY-MM-DD, default today.",
       {**CUSTOMER_ARG,
-       "from": {"type": "string", "description": "\"last\", an invoice number, or \"none\"."},
+       "company": {"type": "string",
+                   "description": "Company id, e.g. example. Needed when more than one company "
+                                  "has billed this customer, or there are several companies "
+                                  "and no history."},
+       "from": {"type": "string",
+                "description": "\"last\", <number> or <company>/<number>, or \"none\"."},
        "period": {"type": "string"}, "invoice_date": {"type": "string"},
        "items": {"type": "array", "items": ITEM_SCHEMA}},
       ("customer",), writes=True)
 def invoice_new(args):
-    company, customer = _company(), _customer(args["customer"])
-    source = _source(customer["id"], args.get("from"))
+    customer = _customer(args["customer"])
+    company, source = _sender_and_source(customer["id"], args.get("company"), args.get("from"))
+    source_company = source_currency = None
+    if source is not None:
+        source_company = source["company_id"]
+        snapshot = (source.get("content") or {}).get("company")
+        source_currency = (snapshot or _company(source_company))["currency"]
     existing = {n[:-5] for n in store.listdir("drafts") if n.endswith(".json")}
     draft = invoice.new_draft(customer, company, source, period=args.get("period"),
                               invoice_date=args.get("invoice_date"),
                               items=args.get("items"),
+                              source_company=source_company, source_currency=source_currency,
                               existing_ids=frozenset(existing | finalize.used_draft_ids()))
     store.write_json(f"drafts/{draft['draft_id']}.json", draft)
     return _summary(draft, company, customer)
@@ -306,8 +367,8 @@ def invoice_new(args):
       "{\"op\": \"change_item\", \"id\": \"L1\", \"field\": \"unit_price\"|\"qty\"|"
       "\"description\"|\"detail\", \"value\": ...}; {\"op\": \"remove_item\", \"id\": \"L2\"}; "
       "{\"op\": \"add_item\", \"item\": {\"description\", \"detail\"?, \"qty\", \"unit_price\"}}; "
-      "{\"op\": \"set\", \"field\": \"invoice_date\"|\"period\"|\"notes\"|\"vat_rate\", "
-      "\"value\": ...} (null clears period or notes).",
+      "{\"op\": \"set\", \"field\": \"invoice_date\"|\"period\"|\"notes\"|\"vat_rate\"|\"company\", "
+      "\"value\": ...} (company takes a company id, null clears period or notes).",
       {"draft_id": {"type": "string"},
        "operations": {"type": "array", "items": {
            "type": "object",
@@ -321,23 +382,24 @@ def invoice_edit(args):
     draft_id = _key(args["draft_id"], "draft_id")
     if finalize.is_draft_locked(draft_id):
         raise ValidationError(f"draft {draft_id} is being finalized and can no longer change")
-    company, draft = _company(), _draft(draft_id)
+    draft = _draft(draft_id)
     customer = _customer(draft["customer_id"])
-    draft = invoice.apply_edits(draft, args["operations"], company, customer)
+    draft = invoice.apply_edits(draft, args["operations"], customer, _company)
     store.write_json(f"drafts/{draft_id}.json", draft)
-    return _summary(draft, company, customer)
+    return _summary(draft, _draft_company(draft), customer)
 
 
-def _invoice_view(rec: dict, company: dict) -> dict:
-    view = {k: rec.get(k) for k in ("invoice_number", "legacy", "source_draft",
+def _invoice_view(rec: dict) -> dict:
+    view = {k: rec.get(k) for k in ("company_id", "invoice_number", "legacy", "source_draft",
                                     "finalized_at") if rec.get(k) is not None}
     for k in ("customer_id", "invoice_date", "due_date", "period", "line_items",
-              "vat_rate", "notes", "source_invoice"):
+              "vat_rate", "notes", "source_invoice", "source_company"):
         if _field(rec, k) is not None:
             view[k] = _field(rec, k)
     content = rec.get("content")
     if isinstance(content, dict):
         co = content["company"]
+        view["company_name"] = co["name"]
         view["customer_name"] = content["customer"]["name"]
         view["totals"] = {k: model.format_money(content["totals"][k], co["currency"],
                                                 co["locale"])
@@ -348,50 +410,53 @@ def _invoice_view(rec: dict, company: dict) -> dict:
 
 
 @tool("invoice_get",
-      "Show a draft (by draft id: its summary) or an invoice (by invoice number).",
-      {"id": {"type": "string", "description": "Draft id or invoice number."}}, ("id",))
+      "Show a draft summary by draft id or an invoice by <number> or <company>/<number>.",
+      {"id": {"type": "string", "description": "Draft id or invoice reference."}}, ("id",),
+      writes=True)
 def invoice_get(args):
-    key = _key(args["id"], "id")
-    company = _company()
-    draft = store.read_json(f"drafts/{key}.json")
-    if draft is not None:
-        return _summary(draft, company, _customer(draft["customer_id"]))
-    rec = store.read_json(f"invoices/{key}.json")
-    if rec is None:
-        raise ValidationError(f"no draft or invoice {key}")
-    return _invoice_view(rec, company)
+    key = args["id"]
+    if isinstance(key, str) and "/" not in key and "\x00" not in key:
+        draft = store.read_json(f"drafts/{_key(key, 'id')}.json")
+        if draft is not None:
+            return _summary(draft, _draft_company(draft), _customer(draft["customer_id"]))
+    try:
+        return _invoice_view(_issued(key))
+    except ledger.NoInvoice:
+        if "/" in str(key):
+            raise
+        raise ValidationError(f"no draft or invoice {key}") from None
 
 
 @tool("invoice_list",
-      "List open drafts and issued invoices, newest first, optionally for one customer "
-      "and/or one year (of the invoice date).",
-      {**CUSTOMER_ARG, "year": {"type": "integer"}})
+      "List open drafts and issued invoices, newest first, optionally filtered by customer, "
+      "company and year of the invoice date.",
+      {**CUSTOMER_ARG, **COMPANY_ARG, "year": {"type": "integer"}})
 def invoice_list(args):
-    company = _company()
-    cid, year = args.get("customer"), args.get("year")
+    cid, company_id, year = args.get("customer"), args.get("company"), args.get("year")
     if year is not None:
         try:
             year = int(year)
         except (TypeError, ValueError):
             raise ValidationError(f"year: {year!r} is not a year") from None
+    if company_id is not None:
+        _company(company_id)            # an unknown company is refused, not an empty list
 
     def keep(rec):
         date = _field(rec, "invoice_date") or ""
         return ((cid is None or _field(rec, "customer_id") == cid)
+                and (company_id is None or rec["company_id"] == company_id)
                 and (year is None or date[:4] == str(year)))
-
-    def newest(rows, key):
-        return sorted(rows, key=lambda r: (r.get("invoice_date") or "", r[key]), reverse=True)
 
     drafts = []
     for d in filter(keep, _records("drafts")):
+        company = _draft_company(d)
         t = invoice.totals(d["line_items"], d["vat_rate"], company["currency"])
-        drafts.append({"draft_id": d["draft_id"], "customer_id": d["customer_id"],
-                       "invoice_date": d["invoice_date"], "period": d.get("period"),
-                       "total": _money(t["total"], company)})
+        drafts.append({"company_id": d["company_id"], "draft_id": d["draft_id"],
+                       "customer_id": d["customer_id"], "invoice_date": d["invoice_date"],
+                       "period": d.get("period"), "total": _money(t["total"], company)})
     invoices = []
-    for r in filter(keep, _records("invoices")):
-        row = {"invoice_number": r["invoice_number"],
+    for r in sorted(filter(keep, ledger.invoices()), key=_issue_order, reverse=True):
+        row = {"company_id": r["company_id"], "invoice_number": r["invoice_number"],
                "customer_id": _field(r, "customer_id"),
                "invoice_date": _field(r, "invoice_date"), "period": _field(r, "period")}
         if r.get("legacy"):
@@ -401,7 +466,8 @@ def invoice_list(args):
             row["total"] = model.format_money(r["content"]["totals"]["total"],
                                               co["currency"], co["locale"])
         invoices.append(row)
-    return {"drafts": newest(drafts, "draft_id"), "invoices": newest(invoices, "invoice_number")}
+    drafts.sort(key=lambda d: (d["invoice_date"] or "", d["draft_id"]), reverse=True)
+    return {"drafts": drafts, "invoices": invoices}
 
 
 def _write_outbox(name: str, data: bytes) -> str:
@@ -435,8 +501,8 @@ def _write_outbox(name: str, data: bytes) -> str:
       "path, for send_media in the chat.",
       {"draft_id": {"type": "string"}}, ("draft_id",))
 def invoice_preview(args):
-    company, draft = _company(), _draft(args["draft_id"])
-    content = _content(draft, company, _customer(draft["customer_id"]))
+    draft = _draft(args["draft_id"])
+    content = _content(draft, _draft_company(draft), _customer(draft["customer_id"]))
     data = invoice_pdf.render_invoice(content, None, draft=True)
     name = f"invoice-draft-{draft['draft_id']}-{secrets.token_hex(3)}.pdf"
     return f"Path: {_write_outbox(name, data)}"
@@ -450,7 +516,7 @@ def _check_finalize_customer(draft_id: str, given) -> None:
         cid = draft["customer_id"]
         name = (store.read_json(f"customers/{cid}.json") or {}).get("name") or cid
     else:
-        found = [r["content"] for r in _records("invoices") + _records("finalizing")
+        found = [r["content"] for r in ledger.invoices() + ledger.claims()
                  if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
         if not found:
             return                      # finalize reports the missing draft
@@ -466,7 +532,7 @@ def _check_finalize_customer(draft_id: str, given) -> None:
       "Issue the draft as the next numbered invoice, only after the operator explicitly "
       "approved its summary: approval_ref is the Ref line of that summary. Renders and "
       "stores the PDF, publishes a copy to handoff, deletes the draft and returns the "
-      "package {invoice_number, pdf_path, email, request_id, total}; hand it back unchanged.",
+      "package {company_id, invoice_number, pdf_path, email, request_id, total}; hand it back unchanged.",
       {"draft_id": {"type": "string"},
        "customer": {"type": "string", "description": "Customer display name, for the approval."},
        "approval_ref": {"type": "string", "description": "The Ref of the approved summary."}},
@@ -480,7 +546,7 @@ def invoice_finalize(args):
         draft = store.read_json(f"drafts/{draft_id}.json")
         if draft is None:
             raise
-        current = _summary(draft, _company(), _customer(draft["customer_id"]))
+        current = _summary(draft, _draft_company(draft), _customer(draft["customer_id"]))
         raise finalize.RefMismatch(
             f"{exc}. Nothing was issued. Show this summary to the operator and finalize "
             f"only after approval of its Ref:\n\n{current}") from None
@@ -489,9 +555,10 @@ def invoice_finalize(args):
 @tool("invoice_package",
       "For an issued invoice: publish its stored PDF to handoff again (handoff copies "
       "expire after 7 days) and return the package again.",
-      {"invoice_number": {"type": "string"}}, ("invoice_number",))
+      {"invoice_number": {"type": "string", "description": "<number> or <company>/<number>."}},
+      ("invoice_number",), writes=True)
 def invoice_package(args):
-    return finalize.package(args["invoice_number"])
+    return finalize.package(*ledger.resolve(args["invoice_number"]))
 
 
 @tool("invoice_discard", "Delete a draft.", {"draft_id": {"type": "string"}},
@@ -514,7 +581,15 @@ def invoice_discard(args):
 # tool once with {"tool": <the protected tool>, "arguments": <the call's
 # arguments>} and shows the answer's lines first on the card:
 #
-#     {"lines": [{"label": "Customer", "value": "Acme B.V. (acme)"}]}
+#     {"lines": [{"label": "From", "value": "Example Holding B.V. (example)"},
+#                {"label": "Customer", "value": "Acme B.V. (acme)"},
+#                {"label": "Total", "value": "November 2026, € 10.164,00"}]}
+#
+# Those are the three lines of a finalize or a discard: the sender company, the
+# customer, and the total after the period when there is one. Once the draft has
+# a number the third line is "Invoice" and starts with it: "INV-2026-0001
+# (number already assigned), November 2026, € 10.164,00". A customer removal has
+# two: the customer, and how many invoices all the companies issued to it.
 #
 # What Casa takes: the whole result is that one JSON object; at most three
 # lines; a label of 1 to 32 characters and a value of 1 to 120. A line over a
@@ -529,16 +604,18 @@ def invoice_discard(args):
 # tool refuses on these checks: an `approval_ref` that is not the draft's
 # current one or a `customer` that is not the draft's (finalize, by the tool's
 # own checks), a draft that is being finalized (discard), a customer that still
-# has an open draft (remove), no company yet (finalize and discard). Other
-# refusals are not looked for.
+# has an open draft (remove), a draft whose company is gone (finalize and
+# discard). Other refusals are not looked for.
 #
-# A customer is shown as "Name (id)". The name is whatever `invoice_customer_set`
-# last wrote, which needs no approval; the id is the part no edit changes, and
-# it tells two customers of one name apart. So the id is never altered: lines
-# are given only for an id of the shape this plugin stores, under a record that
-# carries that same id. Only a name is ever cut, and marked where it is; any
-# other value that is empty, would not print as stored, or does not fit in a
-# line means no lines at all.
+# A company and a customer are shown as "Name (id)". The name is whatever
+# `invoice_company_set` or `invoice_customer_set` last wrote, which needs no
+# approval (for a draft with a number: the name frozen on that invoice); the id
+# is the part no edit changes, and it tells two of one name apart. So the id is
+# never altered: lines are given only for an id of the shape this plugin stores,
+# under a record that carries that same id. An issued invoice's company id is
+# the folder it lies in, never one read from its content. Only a name is ever
+# cut, and marked where it is; any other value that is empty, would not print as
+# stored, or does not fit in a line means no lines at all.
 #
 # A line says what the record was when the card was written. The approval
 # covers the call's arguments, as before.
@@ -553,10 +630,10 @@ def _plain(text) -> str:
 
 
 def _named(name, cid) -> str:
-    """`Name (id)` for an id this plugin stores (at most 40 characters, so the
-    two always fit). A name too long for a card line is cut; the id never is."""
+    """`Name (id)` for a company or customer id this plugin stores (at most 40
+    characters, so the two always fit). A name too long for a card line is cut; the id never is."""
     if not model.is_customer_id(cid):
-        raise ValidationError(f"customer id {cid!r} is not one this plugin stores")
+        raise ValidationError(f"id {cid!r} is not one this plugin stores")
     name = _plain(name or "")
     room = LINE_VALUE_MAX - len(cid) - 3                # " (" and ")"
     if not name or name == cid:
@@ -581,45 +658,47 @@ def _line(label: str, value: str) -> dict:
     return {"label": label, "value": value}
 
 
-def _invoice_lines(name, cid, period, total: str, number=None) -> list[dict]:
-    lines = [_line("Customer", _named(name, cid))]
-    month = model.period_label(period) if period else None
-    if number is not None:
-        lines.append(_line("Invoice", ", ".join(
-            filter(None, [f"{number} (number already assigned)", month]))))
-    elif month:
-        lines.append(_line("Period", month))
-    return lines + [_line("Total", total)]
+def _invoice_lines(sender: str, customer: str, period, total: str, number=None) -> list[dict]:
+    """The three lines of a draft; `sender` and `customer` as `_named` gives them."""
+    parts = [f"{number} (number already assigned)"] if number is not None else []
+    if period:
+        parts.append(model.period_label(period))
+    return [_line("From", sender), _line("Customer", customer),
+            _line("Total" if number is None else "Invoice", ", ".join([*parts, total]))]
 
 
 def _describe_finalize(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    issued = [r for r in _records("invoices") + _records("finalizing")
+    issued = [r for r in ledger.invoices() + ledger.claims()
               if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
     if issued:                          # finalize hands that invoice back
         content, number = issued[0]["content"], issued[0]["invoice_number"]
+        company_id = issued[0]["company_id"]
     else:
-        draft = _draft(draft_id)
-        content, number = _content(draft, _company(), _customer(draft["customer_id"])), None
+        draft, number = _draft(draft_id), None
+        company_id = draft["company_id"]
+        content = _content(draft, _company(company_id), _customer(draft["customer_id"]))
     if invoice.compute_ref(content) != args.get("approval_ref"):
         return []
     _check_finalize_customer(draft_id, args.get("customer"))
     company = content["company"]
-    total = model.format_money(content["totals"]["total"], company["currency"],
-                               company["locale"])
-    return _invoice_lines(content["customer"]["name"], content["customer_id"],
-                          content.get("period"), total, number)
+    return _invoice_lines(_named(company["name"], company_id),
+                          _named(content["customer"]["name"], content["customer_id"]),
+                          content.get("period"), _money(content["totals"]["total"], company),
+                          number)
 
 
 def _describe_discard(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    company, draft = _company(), _draft(draft_id)
+    draft = _draft(draft_id)
     if finalize.is_draft_locked(draft_id):
         return []
+    company = _draft_company(draft)
     customer = _stored_customer(draft["customer_id"])
     total = invoice.totals(draft["line_items"], draft["vat_rate"], company["currency"])
-    return _invoice_lines(customer.get("name"), customer["id"], draft.get("period"),
-                          _money(total["total"], company))
+    return _invoice_lines(_named(company.get("name"), company["id"]),
+                          _named(customer.get("name"), customer["id"]),
+                          draft.get("period"), _money(total["total"], company))
 
 
 def _describe_customer_remove(args: dict) -> list[dict]:
@@ -627,7 +706,7 @@ def _describe_customer_remove(args: dict) -> list[dict]:
     cid = customer["id"]
     if any(d.get("customer_id") == cid for d in _records("drafts")):
         return []
-    mine = [r for r in _records("invoices") if _field(r, "customer_id") == cid]
+    mine = [r for r in ledger.invoices() if _field(r, "customer_id") == cid]
     issued = "none issued"
     if mine:
         latest = max((_field(r, "invoice_date") or "" for r in mine))
@@ -643,8 +722,8 @@ DESCRIBED = {"invoice_finalize": _describe_finalize, "invoice_discard": _describ
 @tool("describe_call",
       "For Casa, not for a conversation. Casa calls this itself while it writes the "
       "approval card of invoice_finalize, invoice_discard or invoice_customer_remove, "
-      "and shows the answer's lines first on the card: the customer, period and total "
-      "of the draft, or the customer and how many invoices it was issued. Reads only.",
+      "and shows the answer's lines first on the card: the sender, customer, period and "
+      "total of the draft, or the customer and how many invoices it was issued. Reads only.",
       {"tool": {"type": "string", "description": "The protected tool about to be called."},
        "arguments": {"type": "object", "description": "That call's arguments."}},
       setup=False)
