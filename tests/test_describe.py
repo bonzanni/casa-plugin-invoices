@@ -189,8 +189,8 @@ class TestFinalize(DescribeBase):
         number = self.finalize(draft, ref)["invoice_number"]
         path = f"invoices/example/{number}.json"
         record = store.read_json(path)
+        del record["company_id"]                # as a record moved in by hand may be
         for inside in ("second", None):         # None: a record moved in without one
-            record["company_id"] = "second"
             record["content"]["company"].pop("id", None)
             if inside:
                 record["content"]["company"]["id"] = inside
@@ -198,6 +198,8 @@ class TestFinalize(DescribeBase):
             ref = finalize.invoice.compute_ref(record["content"])
             self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref))[0],
                              line("From", SENDER), inside)
+        store.write_json(path, {**record, "company_id": "second"})
+        self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [])
 
 
 class TestDiscard(DescribeBase):

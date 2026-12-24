@@ -58,10 +58,12 @@ def _records(root: str, company_id: str | None) -> list[dict]:
             if record is not None:  # A claim can disappear between listing and reading.
                 if not isinstance(record, dict):
                     raise store.StoreError(f"{rel}: not an invoice record")
-                # Finalize and recovery act on the number inside the record, so a copy
-                # under another name would stand in for the invoice of that number.
+                # A record must be where it says it is: finalize and recovery would act on
+                # a copy under another name or company as if it were that invoice.
                 if record.get("invoice_number", number) != number:
                     raise store.StoreError(f"{rel}: not the record of {number}")
+                if record.get("company_id", cid) != cid:
+                    raise store.StoreError(f"{rel}: not a record of company {cid}")
                 record["company_id"] = cid
                 records.append(record)
     return records

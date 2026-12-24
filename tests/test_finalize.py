@@ -376,6 +376,32 @@ class TestFinalize(FinalizeTestBase):
         self.assertEqual(self.finalize(draft_id, ref)["invoice_number"], n)
         self.assertEqual(self.assert_complete("second", n, draft_id)["content"], claim["content"])
 
+    def test_a_claim_copied_to_another_company_stops_recovery(self):
+        n = "INV-2026-0001"
+        other = self.new_draft()
+        draft_id, ref = self.new_draft(company="second")
+        self.crash_at("invoice")
+        with self.assertRaises(Crash):
+            self.finalize(draft_id, ref)
+        finalize._STEP_HOOK = None
+        claim = store.read_json(f"finalizing/second/{n}.json")
+        before = self.invoice_bytes("second")
+        self.assertEqual(list(before), [f"{n}.json", f"{n}.pdf"])
+        stray = f"finalizing/example/{n}.json"
+        store.write_json(stray, claim)
+        for call in (finalize.resume_pending, lambda: self.finalize(draft_id, ref),
+                     lambda: self.finalize(*other)):
+            with self.assertRaisesRegex(store.StoreError, stray):
+                call()
+            self.assertEqual(store.read_json(f"finalizing/second/{n}.json"), claim)
+            self.assertEqual(self.invoice_bytes("second"), before)
+            self.assertEqual(self.files("invoices/example"), [])
+        store.delete(stray)                 # resolved by hand: each company issues its own
+        pkg = self.finalize(draft_id, ref)
+        self.assertEqual((pkg["company_id"], pkg["request_id"]), ("second", f"invoice:second:{n}"))
+        pkg = self.finalize(*other)
+        self.assertEqual((pkg["company_id"], pkg["request_id"]), ("example", f"invoice:example:{n}"))
+
     def test_resume_precedes_even_the_first_lookup(self):
         draft = self.new_draft()
         with mock.patch.object(finalize, "resume_pending", side_effect=Crash) as resume, \
@@ -664,15 +690,20 @@ class TestFinalize(FinalizeTestBase):
             finalize.package("example/", "INV-2026-0001")
 
     def test_retry_and_package_use_the_invoice_folder_as_company(self):
-        draft = self.new_draft(company="second")
-        issued = self.finalize(*draft)
+        draft_id, ref = self.new_draft(company="second")
+        issued = self.finalize(draft_id, ref)
         path = "invoices/second/INV-2026-0001.json"
         rec = store.read_json(path)
-        rec["company_id"] = "example"
+        del rec["company_id"]
+        rec["content"]["company"]["id"] = "example"
+        ref = invoice.compute_ref(rec["content"])
         store.write_json(path, rec)
         self.assert_same_package(issued, finalize.package("second", "INV-2026-0001"))
-        self.assert_same_package(issued, self.finalize(*draft))
+        self.assert_same_package(issued, self.finalize(draft_id, ref))
         self.assertEqual(store.read_json(path), rec)
+        store.write_json(path, {**rec, "company_id": "example"})
+        with self.assertRaisesRegex(store.StoreError, f"^{path}: not a record of company second$"):
+            self.finalize(draft_id, ref)
 
     def test_package_refuses_a_pdf_that_does_not_match(self):
         draft_id, ref = self.new_draft()
@@ -726,8 +757,8 @@ class TestFinalize(FinalizeTestBase):
         finalize._STEP_HOOK = None
         path = "finalizing/second/INV-2026-0001.json"
         claim = store.read_json(path)
-        claim["company_id"] = "example"
-        del claim["content"]["company"]["id"]
+        del claim["company_id"]
+        claim["content"]["company"]["id"] = "example"
         store.write_json(path, claim)
         self.assertEqual(finalize.resume_pending(), ["INV-2026-0001", "INV-2026-0001"])
         for company, (draft_id, ref) in drafts.items():

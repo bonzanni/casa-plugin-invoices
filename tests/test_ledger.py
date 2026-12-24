@@ -29,12 +29,13 @@ class TestLedger(unittest.TestCase):
 
     def test_a_record_is_attributed_by_its_folder(self):
         store.write_json("invoices/a/N1.json", {})
-        store.write_json("invoices/a/N2.json", {"company_id": "b"})
+        inside = {"content": {"company": {"id": "b"}}}      # never read for the company
+        store.write_json("invoices/a/N2.json", inside)
         records = ledger.invoices("a")
         self.assertEqual(len(records), 2)
         self.assertEqual({r["company_id"] for r in records}, {"a"})
         self.assertIsNone(store.read_json("invoices/a/N1.json").get("company_id"))
-        self.assertEqual(store.read_json("invoices/a/N2.json")["company_id"], "b")
+        self.assertEqual(store.read_json("invoices/a/N2.json"), inside)
 
     def test_a_file_that_is_not_an_invoice_record_is_named(self):
         for root, listing in (("invoices", ledger.invoices), ("finalizing", ledger.claims)):
@@ -51,6 +52,16 @@ class TestLedger(unittest.TestCase):
                     rel = f"{root}/a/000-backup.json"
                     store.write_json(rel, {"invoice_number": number})
                     with self.assertRaisesRegex(store.StoreError, f"^{rel}: not the record of 000-backup$"):
+                        listing()
+                    store.delete(rel)
+
+    def test_a_record_that_names_another_company_than_its_folder_is_refused(self):
+        for root, listing in (("invoices", ledger.invoices), ("finalizing", ledger.claims)):
+            for stored in ("b", None):
+                with self.subTest(root=root, stored=stored):
+                    rel = f"{root}/a/INV-2026-0001.json"
+                    store.write_json(rel, {"invoice_number": "INV-2026-0001", "company_id": stored})
+                    with self.assertRaisesRegex(store.StoreError, f"^{rel}: not a record of company a$"):
                         listing()
                     store.delete(rel)
 

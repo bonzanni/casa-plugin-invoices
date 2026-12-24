@@ -895,12 +895,13 @@ class TestSenders(ToolsTestBase):
                          "error: invoice second/INV-2026-0002: that finalize is not complete; "
                          "finalize the draft again")
 
-    def test_a_unique_bare_number_uses_its_folder_even_with_conflicting_ids(self):
+    def test_a_unique_bare_number_uses_its_folder_whatever_id_the_content_holds(self):
         self.both()
         number = self.issue("second", items=self.LICENCE)["invoice_number"]
         path = f"invoices/second/{number}.json"
         record = store.read_json(path)
-        record["company_id"] = record["content"]["company"]["id"] = "example"
+        del record["company_id"]
+        record["content"]["company"]["id"] = "example"
         store.write_json(path, record)
         self.assertEqual(self.ok_json("invoice_get", {"id": number})["company_id"], "second")
         self.assertEqual(self.ok_json("invoice_package", {"invoice_number": number})["company_id"],
@@ -909,6 +910,9 @@ class TestSenders(ToolsTestBase):
         saved = store.read_json(f"drafts/{draft}.json")
         self.assertEqual((saved["company_id"], saved["source_company"]), ("second", "second"))
         self.assertEqual(store.read_json(path), record)
+        store.write_json(path, {**record, "company_id": "example"})
+        for tool, args in (("invoice_new", {"customer": "acme", "from": number}), ("invoice_list", {})):
+            self.assertEqual(self.fails(tool, args), f"error: {path}: not a record of company second")
 
     def test_a_draft_id_takes_precedence_over_an_invoice_number(self):
         self.issue_both()
