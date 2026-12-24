@@ -31,14 +31,14 @@ class TestCompany(unittest.TestCase):
     def test_company_requires_core_fields(self):
         patch = {k: v for k, v in COMPANY.items() if k != "iban"}
         with self.assertRaises(ValidationError) as cm:
-            model.merge_company(None, patch)
+            model.merge_company(None, patch, "example")
         self.assertIn("iban", str(cm.exception))
         with self.assertRaises(ValidationError) as cm:
-            model.merge_company(None, {**COMPANY, "address_lines": []})
+            model.merge_company(None, {**COMPANY, "address_lines": []}, "example")
         self.assertIn("address_lines", str(cm.exception))
 
     def test_company_defaults_applied(self):
-        c = model.merge_company(None, COMPANY)
+        c = model.merge_company(None, COMPANY, "example")
         self.assertEqual(c["locale"], "nl-NL")
         self.assertEqual(c["timezone"], "Europe/Amsterdam")
         self.assertEqual(c["numbering"],
@@ -48,8 +48,8 @@ class TestCompany(unittest.TestCase):
         self.assertEqual(model.COMPANY_DEFAULTS["numbering"]["next_seq"], 1)
 
     def test_company_partial_update_keeps_other_fields(self):
-        c = model.merge_company(None, {**COMPANY, "vat_id": "NL001234567B01"})
-        c2 = model.merge_company(c, {"bank": "ING", "numbering": {"next_seq": 7}})
+        c = model.merge_company(None, {**COMPANY, "vat_id": "NL001234567B01"}, "example")
+        c2 = model.merge_company(c, {"bank": "ING", "numbering": {"next_seq": 7}}, "example")
         self.assertEqual(c2["bank"], "ING")
         self.assertEqual(c2["iban"], COMPANY["iban"])
         self.assertEqual(c2["vat_id"], "NL001234567B01")
@@ -67,8 +67,27 @@ class TestCompany(unittest.TestCase):
             ({"colour": "red"}, "colour"),
         ]:
             with self.assertRaises(ValidationError, msg=patch) as cm:
-                model.merge_company(None, {**COMPANY, **patch})
+                model.merge_company(None, {**COMPANY, **patch}, "example")
             self.assertIn(field, str(cm.exception))
+
+    def test_a_company_carries_its_id(self):
+        c = model.merge_company(None, COMPANY, "example")
+        self.assertEqual(c["id"], "example")
+
+    def test_a_company_id_follows_the_customer_id_rule(self):
+        for bad in ("Example", "a/b", "..", "", "-a", "a" * 41, None):
+            with self.assertRaisesRegex(model.ValidationError, "company id"):
+                model.merge_company(None, COMPANY, bad)
+
+    def test_the_id_in_the_fields_must_be_the_companys(self):
+        with self.assertRaisesRegex(model.ValidationError, "company id"):
+            model.merge_company(None, {**COMPANY, "id": "other"}, "example")
+
+    def test_numbering_cannot_be_cleared(self):
+        c = model.merge_company(None, COMPANY, "example")
+        c["numbering"].update(next_seq=42, seq_year=2026)
+        with self.assertRaisesRegex(model.ValidationError, "numbering"):
+            model.merge_company(c, {"numbering": None}, "example")
 
 
 class TestCustomer(unittest.TestCase):
@@ -113,7 +132,7 @@ class TestText(unittest.TestCase):
         self.assertIn("'Ł'", str(cm.exception))
         self.assertIn("name", str(cm.exception))
         with self.assertRaises(ValidationError):
-            model.merge_company(None, {**COMPANY, "address_lines": ["ul. Łódź 1"]})
+            model.merge_company(None, {**COMPANY, "address_lines": ["ul. Łódź 1"]}, "example")
 
     def test_euro_sign_allowed(self):
         self.assertEqual(model.check_text("Fee €", "description"), "Fee €")
@@ -269,7 +288,7 @@ class TestReviewFixes(unittest.TestCase):
             self.assertEqual(model.canonical_rate(raw), want, raw)
         with self.assertRaises(ValidationError):
             model.canonical_rate("101")
-        c = model.merge_company(None, {**COMPANY, "default_vat_rate": "+021.0"})
+        c = model.merge_company(None, {**COMPANY, "default_vat_rate": "+021.0"}, "example")
         self.assertEqual(c["default_vat_rate"], "21")
         cu = model.merge_customer(None, {**CUSTOMER, "vat_rate": "09.00"})
         self.assertEqual(cu["vat_rate"], "9")

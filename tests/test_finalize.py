@@ -28,6 +28,7 @@ PLUGIN_ROOT = str(ROOT)
 
 COMPANY = model.validate_company({
     **copy.deepcopy(model.COMPANY_DEFAULTS),
+    "id": "example",
     "name": "Example Holding B.V.",
     "address_lines": ["Keizersgracht 1", "1015 CJ Amsterdam"],
     "country": "Netherlands",
