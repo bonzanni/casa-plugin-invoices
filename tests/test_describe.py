@@ -12,6 +12,7 @@ from test_tools import ITEMS, LEGACY
 sys.path.insert(0, str(test_tools.SERVER))
 import finalize  # noqa: E402
 import store  # noqa: E402
+import tools  # noqa: E402
 
 SENDER = "Example Holding B.V. (example)"
 SECOND = "Second Co B.V. (second)"
@@ -140,6 +141,16 @@ class TestFinalize(DescribeBase):
                 self.assertEqual(self.describe("invoice_finalize",
                                                self.args(draft, ref, "Renamed B.V.")), [])
                 self.finalize(draft, ref)
+
+    def test_the_customer_is_checked_against_the_content_the_card_shows(self):
+        # The card reads without the lock. A claim that appears after it chose the live
+        # draft must not be what the customer is checked against: one reading for both.
+        draft, ref = self.new(items=ITEMS)
+        claim = {"invoice_number": "INV-2026-0001", "company_id": "example",
+                 "content": {"customer_id": "acme", "customer": {"name": "Other B.V."}}}
+        with mock.patch.object(tools, "_started", side_effect=[None, claim, claim]):
+            self.assertEqual(self.describe("invoice_finalize",
+                                           self.args(draft, ref, "Other B.V.")), [])
 
     def test_an_open_claim_of_another_company_is_described(self):
         self.setup_second()

@@ -533,6 +533,12 @@ def invoice_preview(args):
     return f"Path: {_write_outbox(name, data)}"
 
 
+def _names_customer(given, cid: str, name: str) -> bool:
+    """`given` is that customer's id or name (trimmed, any case)."""
+    norm = given.strip().casefold() if isinstance(given, str) else None
+    return norm in (cid.casefold(), name.strip().casefold())
+
+
 def _check_finalize_customer(draft_id: str, given) -> None:
     """The `customer` shown on the approval card must be the draft's (id or
     name, trimmed, any case); once its finalize has started, the approved one."""
@@ -548,8 +554,7 @@ def _check_finalize_customer(draft_id: str, given) -> None:
         cid = draft["customer_id"]
         name = (store.read_json(f"customers/{cid}.json") or {}).get("name") or cid
         outcome = "Nothing was issued."
-    norm = given.strip().casefold() if isinstance(given, str) else None
-    if norm not in (cid.casefold(), name.strip().casefold()):
+    if not _names_customer(given, cid, name):
         raise ValidationError(
             f"customer: {given!r} is not the customer of draft {draft_id}; it is for "
             f"{name} ({cid}). {outcome}")
@@ -704,9 +709,12 @@ def _describe_finalize(args: dict) -> list[dict]:
         draft, number = _draft(draft_id), None
         company_id = draft["company_id"]
         content = _content(draft, _company(company_id), _customer(draft["customer_id"]))
-    if invoice.compute_ref(content) != args.get("approval_ref"):
+    # The Ref and the customer are checked against the content shown, from one reading:
+    # the card takes no lock, and a second lookup could find a claim the first did not.
+    if (invoice.compute_ref(content) != args.get("approval_ref")
+            or not _names_customer(args.get("customer"), content["customer_id"],
+                                   content["customer"]["name"])):
         return []
-    _check_finalize_customer(draft_id, args.get("customer"))
     company = content["company"]
     return _invoice_lines(_named(company["name"], company_id),
                           _named(content["customer"]["name"], content["customer_id"]),
