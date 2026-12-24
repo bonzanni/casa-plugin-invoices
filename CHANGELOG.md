@@ -8,6 +8,9 @@ Casa floor: v0.376.1 (unchanged). The company profile says the next invoice numb
   record is now under `company`, and `next_invoice_number` is the number an invoice
   dated today would get. It returned the record only, and its starting number
   (`next_seq`) was taken for the next number after later invoices were issued (#17).
+  To read the invoices it now waits for another invoices call to finish, as
+  `invoice_get` does, and answers "busy" when that takes too long; before, it answered
+  at once.
 - The descriptions of both tools and the skill say that `next_seq` is a starting
   number.
 
