@@ -196,8 +196,8 @@ def company_set(args):
         drafts = sorted(d["draft_id"] for d in _records("drafts") if d.get("company_id") == cid)
         if drafts:
             raise ValidationError(
-                f"currency: finalize or discard the open drafts of company {cid} "
-                f"({', '.join(drafts)}) first")
+                f"currency: finalize the open drafts of company {cid} "
+                f"({', '.join(drafts)}) first, or discard those not yet being finalized")
     n = company["numbering"]
     year = _this_year(company)
     old = (current or model.COMPANY_DEFAULTS)["numbering"]

@@ -431,7 +431,7 @@ class TestCompanies(ToolsTestBase):
         change = {"company": "example", "fields": {"currency": "USD"}}
         text = self.fails("invoice_company_set", change)
         self.assertIn("currency", text)
-        self.assertIn("finalize or discard", text)
+        self.assertIn("first, or discard those not yet being finalized", text)
         self.assertNotIn(other, text)
         self.assertEqual(store.read_json("companies/example.json"), before)
         for draft in drafts:
