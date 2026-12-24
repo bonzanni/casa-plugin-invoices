@@ -422,6 +422,39 @@ class TestCompanies(ToolsTestBase):
         self.assertEqual(out["company"]["numbering"],
                          {"pattern": "F{YYYY}.{seq:3}", "next_seq": 2, "seq_year": self.year})
 
+    def change_pattern(self, cid):
+        return "invoice_company_set", {
+            "company": cid, "fields": {"numbering": {"pattern": "F{YYYY}.{seq:3}"}}}
+
+    def test_a_pattern_change_continues_from_the_companys_own_old_pattern(self):
+        self.setup_company()
+        self.setup_second(numbering={"pattern": "S{YYYY}-{seq:4}"})
+        self.issue("second", f"S{self.year}-0005")
+        out = self.ok_json(*self.change_pattern("second"))
+        self.assertEqual(out["next_invoice_number"], f"F{self.year}.006")
+        self.assertEqual(store.read_json("companies/second.json")["numbering"],
+                         {"pattern": "F{YYYY}.{seq:3}", "next_seq": 6, "seq_year": self.year})
+
+    def test_another_years_floor_blocks_a_pattern_change_of_that_company_only(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year - 1}-0041")
+        self.setup_second()
+        before = store.read_json("companies/example.json")
+        out = self.ok_json(*self.change_pattern("second"))
+        self.assertEqual(out["next_invoice_number"], f"F{self.year}.001")
+        self.assertIn(f"numbering.pattern: a starting number for {self.year - 1} is set",
+                      self.fails(*self.change_pattern("example")))
+        self.assertEqual(store.read_json("companies/example.json"), before)
+
+    def test_a_pattern_change_keeps_the_companys_own_floor(self):
+        self.setup_company()
+        self.setup_second()
+        self.ok("invoice_company_set", {"company": "second", "fields": {},
+                                        "last_invoice_number": f"INV-{self.year}-0041"})
+        out = self.ok_json(*self.change_pattern("second"))
+        self.assertEqual(out["next_invoice_number"], f"F{self.year}.042")
+        self.assertEqual(store.read_json("companies/second.json")["numbering"],
+                         {"pattern": "F{YYYY}.{seq:3}", "next_seq": 42, "seq_year": self.year})
+
     def test_a_company_argument_that_is_no_id_writes_nothing(self):
         for bad in ("Example", "a/b", "..", "", "-a", "a" * 41, 5):
             text = self.fails("invoice_company_set", {"company": bad, "fields": COMPANY})
