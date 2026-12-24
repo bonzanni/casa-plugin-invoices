@@ -694,6 +694,10 @@ class TestCompany(ToolsTestBase):
                 self.assertIn("numbering.pattern", text)
                 self.assertIn("start or end with a space", text)
                 self.assertIn("two spaces in a row", text)
+        self.ok("invoice_company_set", {
+            "company": "example", "fields": {"numbering": {"pattern": "{YYYY} {seq:1}"}}})
+        draft = self.new(items=ITEMS, invoice_date="2025-01-15")
+        self.assertEqual(self.finalize(*draft)["invoice_number"], "2025 1")
         company = store.read_json("companies/example.json")
         company["numbering"]["pattern"] = " {YYYY}  {seq:1} "
         store.write_json("companies/example.json", company)
@@ -740,6 +744,27 @@ class TestCompany(ToolsTestBase):
                            {"company": "example", "fields": {**COMPANY, "numbering": {"next_seq": 42}}})
         self.assertEqual(out["company"]["numbering"]["seq_year"], year)
         self.assertEqual(out["next_invoice_number"], f"INV-{year}-0042")
+
+    def test_next_seq_for_last_year_starts_that_years_series_only(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        out = self.ok_json("invoice_company_set", {"company": "example", "fields": {
+            **COMPANY, "numbering": {"next_seq": 5, "seq_year": year - 1}}})
+        self.assertEqual(out["company"]["numbering"],
+                         {"pattern": "INV-{YYYY}-{seq:4}", "next_seq": 5, "seq_year": year - 1})
+        self.assertEqual(out["next_invoice_number"], f"INV-{year}-0001")
+        self.setup_customer()
+        draft, ref = self.new(items=ITEMS, invoice_date=f"{year - 1}-12-15")
+        self.assertEqual(self.finalize(draft, ref)["invoice_number"], f"INV-{year - 1}-0005")
+
+    def test_the_stored_pattern_sent_again_keeps_another_years_starting_number(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        numbering = self.setup_company(
+            last_invoice_number=f"INV-{year - 1}-0041")["company"]["numbering"]
+        self.assertEqual((numbering["next_seq"], numbering["seq_year"]), (42, year - 1))
+        out = self.ok_json("invoice_company_set", {"company": "example", "fields": {
+            "numbering": {"pattern": numbering["pattern"]}}})
+        self.assertEqual(out["company"]["numbering"], numbering)
+        self.assertEqual(out["next_invoice_number"], f"INV-{year}-0001")
 
     def test_pattern_change_with_explicit_next_seq(self):
         self.setup_company()
