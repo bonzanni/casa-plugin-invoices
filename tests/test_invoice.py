@@ -603,6 +603,7 @@ class TestSummary(unittest.TestCase):
         copied = {"source": SOURCE, "invoice_date": "2026-11-30", "source_currency": "EUR"}
         d = _new(company=B, source_company="example", **copied)
         self.assertIn("\nCopied from: INV-2026-0011 (example)\n", summary_for(d, B))
+        self.assertEqual(summary_for(d, B).splitlines()[1], "From: Second Co B.V. (second)")
         same = _new(company=A, source_company="example", **copied)
         self.assertIn("\nCopied from: INV-2026-0011\n", summary_for(same, A))
         unknown = _new(company=A, **copied)
