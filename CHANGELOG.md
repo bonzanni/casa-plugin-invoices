@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2 — 2026-12-24
+
+Casa floor: v0.376.1 (unchanged). The company profile says the next invoice number.
+
+- Changed: `invoice_company_get` answers as `invoice_company_set` does: the stored
+  record is now under `company`, and `next_invoice_number` is the number an invoice
+  dated today would get. It returned the record only, and its starting number
+  (`next_seq`) was taken for the next number after later invoices were issued (#17).
+- The descriptions of both tools and the skill say that `next_seq` is a starting
+  number.
+
 ## 0.5.1 — 2026-12-24
 
 Casa floor: v0.376.1 (unchanged). Fixes the nine open defects. One behaviour changed,
