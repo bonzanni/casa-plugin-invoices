@@ -1,5 +1,6 @@
 # server/tools.py
-"""The 14 MCP tools (spec 5.4): schemas and handlers, registered into
+"""The MCP tools (the 14 of spec 5.4, and `describe_call` for Casa's approval
+cards): schemas and handlers, registered into
 `invoices_server.TOOLS`. A handler returns text or a dict (sent as JSON) and
 raises for errors; the dispatcher holds the write lock around every tool
 registered with `writes=True`, so nothing here takes it.
@@ -502,3 +503,153 @@ def invoice_discard(args):
     _draft(draft_id)
     store.delete(f"drafts/{draft_id}.json")
     return f"Discarded draft {draft_id}."
+
+
+# ---------------------------------------------------------------- approval card
+#
+# A protected tool takes an id, and a card written from the call can show no
+# more than that id. The manifest names `describe_call` as `casa.describeTool`:
+# while Casa (0.399.0 and later) writes the approval card of a protected call,
+# it starts this server in a process of its own, beside the agent's, calls the
+# tool once with {"tool": <the protected tool>, "arguments": <the call's
+# arguments>} and shows the answer's lines first on the card:
+#
+#     {"lines": [{"label": "Customer", "value": "Acme B.V. (acme)"}]}
+#
+# What Casa takes: the whole result is that one JSON object; at most three
+# lines; a label of 1 to 32 characters and a value of 1 to 120. A line over a
+# limit is dropped whole, and a character that does not print is spelled out as
+# six, so a value is made plain and made to fit here.
+#
+# It only reads, and takes no lock: the arguments are the agent's and nobody has
+# approved anything yet. An open claim is described, never completed.
+#
+# {"lines": []} is the ordinary answer, never an error. It is the answer for a
+# tool or an id nothing has, for a file this cannot read, and for the calls the
+# tool refuses on these checks: an `approval_ref` that is not the draft's
+# current one or a `customer` that is not the draft's (finalize, by the tool's
+# own checks), a draft that is being finalized (discard), a customer that still
+# has an open draft (remove), no company yet (finalize and discard). Other
+# refusals are not looked for.
+#
+# A customer is shown as "Name (id)". The name is whatever `invoice_customer_set`
+# last wrote, which needs no approval; the id is the part no edit changes, and
+# it tells two customers of one name apart. So the id is never altered: lines
+# are given only for an id of the shape this plugin stores, under a record that
+# carries that same id. Only a name is ever cut, and marked where it is; any
+# other value that is empty, would not print as stored, or does not fit in a
+# line means no lines at all.
+#
+# A line says what the record was when the card was written. The approval
+# covers the call's arguments, as before.
+
+LINE_VALUE_MAX = 120
+
+
+def _plain(text) -> str:
+    """One line of printable text: a character that does not print becomes a
+    space, and a run of spaces becomes one."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+
+
+def _named(name, cid) -> str:
+    """`Name (id)` for an id this plugin stores (at most 40 characters, so the
+    two always fit). A name too long for a card line is cut; the id never is."""
+    if not model.is_customer_id(cid):
+        raise ValidationError(f"customer id {cid!r} is not one this plugin stores")
+    name = _plain(name or "")
+    room = LINE_VALUE_MAX - len(cid) - 3                # " (" and ")"
+    if not name or name == cid:
+        return cid
+    if len(name) > room:
+        name = name[:room - 1].rstrip() + "…"
+    return f"{name} ({cid})"
+
+
+def _stored_customer(cid) -> dict:
+    """The customer stored under `cid`, when the record carries that id itself."""
+    customer = _customer(cid)
+    if customer.get("id") != cid:
+        raise ValidationError(f"customers/{cid}.json is another customer's record")
+    return customer
+
+
+def _line(label: str, value: str) -> dict:
+    """A card line, for a value that is shown exactly as it is; else ValidationError."""
+    if not isinstance(value, str) or value != _plain(value) or len(value) > LINE_VALUE_MAX:
+        raise ValidationError(f"{label}: {value!r} cannot be shown in a card line")
+    return {"label": label, "value": value}
+
+
+def _invoice_lines(name, cid, period, total: str, number=None) -> list[dict]:
+    lines = [_line("Customer", _named(name, cid))]
+    month = model.period_label(period) if period else None
+    if number is not None:
+        lines.append(_line("Invoice", ", ".join(
+            filter(None, [f"{number} (number already assigned)", month]))))
+    elif month:
+        lines.append(_line("Period", month))
+    return lines + [_line("Total", total)]
+
+
+def _describe_finalize(args: dict) -> list[dict]:
+    draft_id = _key(args.get("draft_id"), "draft_id")
+    issued = [r for r in _records("invoices") + _records("finalizing")
+              if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
+    if issued:                          # finalize hands that invoice back
+        content, number = issued[0]["content"], issued[0]["invoice_number"]
+    else:
+        draft = _draft(draft_id)
+        content, number = _content(draft, _company(), _customer(draft["customer_id"])), None
+    if invoice.compute_ref(content) != args.get("approval_ref"):
+        return []
+    _check_finalize_customer(draft_id, args.get("customer"))
+    company = content["company"]
+    total = model.format_money(content["totals"]["total"], company["currency"],
+                               company["locale"])
+    return _invoice_lines(content["customer"]["name"], content["customer_id"],
+                          content.get("period"), total, number)
+
+
+def _describe_discard(args: dict) -> list[dict]:
+    draft_id = _key(args.get("draft_id"), "draft_id")
+    company, draft = _company(), _draft(draft_id)
+    if finalize.is_draft_locked(draft_id):
+        return []
+    customer = _stored_customer(draft["customer_id"])
+    total = invoice.totals(draft["line_items"], draft["vat_rate"], company["currency"])
+    return _invoice_lines(customer.get("name"), customer["id"], draft.get("period"),
+                          _money(total["total"], company))
+
+
+def _describe_customer_remove(args: dict) -> list[dict]:
+    customer = _stored_customer(args.get("customer"))
+    cid = customer["id"]
+    if any(d.get("customer_id") == cid for d in _records("drafts")):
+        return []
+    mine = [r for r in _records("invoices") if _field(r, "customer_id") == cid]
+    issued = "none issued"
+    if mine:
+        latest = max((_field(r, "invoice_date") or "" for r in mine))
+        issued = f"{len(mine)} issued" + (f", the latest dated {latest}" if latest else "")
+    return [_line("Customer", _named(customer.get("name"), cid)), _line("Invoices", issued)]
+
+
+#: The protected tools, each with what says which record a call of it acts on.
+DESCRIBED = {"invoice_finalize": _describe_finalize, "invoice_discard": _describe_discard,
+             "invoice_customer_remove": _describe_customer_remove}
+
+
+@tool("describe_call",
+      "For Casa, not for a conversation. Casa calls this itself while it writes the "
+      "approval card of invoice_finalize, invoice_discard or invoice_customer_remove, "
+      "and shows the answer's lines first on the card: the customer, period and total "
+      "of the draft, or the customer and how many invoices it was issued. Reads only.",
+      {"tool": {"type": "string", "description": "The protected tool about to be called."},
+       "arguments": {"type": "object", "description": "That call's arguments."}},
+      setup=False)
+def describe_call(args):
+    try:
+        return {"lines": DESCRIBED[args.get("tool")](args.get("arguments"))}
+    except Exception:       # a tool or an id nothing has, a file that cannot be read
+        return {"lines": []}

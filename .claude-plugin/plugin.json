@@ -1,6 +1,6 @@
 {
   "name": "invoices",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Invoicing for Casa: your company and customers, invoice drafts reused from the previous invoice, numbered finalized invoices with an in-process PDF, published to Casa's handoff folder with a filled email ready to send.",
   "author": {
     "name": "Nicola Bonzanni"
@@ -15,7 +15,9 @@
     "casa"
   ],
   "casa": {
+    "describeTool": "describe_call",
     "provides_tools": [
+      "mcp__plugin_invoices_invoices__describe_call",
       "mcp__plugin_invoices_invoices__invoice_company_get",
       "mcp__plugin_invoices_invoices__invoice_company_set",
       "mcp__plugin_invoices_invoices__invoice_customer_get",
@@ -48,6 +50,9 @@
     "resultContract": {
       "version": 1,
       "tools": {
+        "describe_call": {
+          "result": "safe"
+        },
         "invoice_company_get": {
           "result": "safe"
         },

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 — 2026-12-24
+
+Casa floor: v0.376.1 (unchanged). The new lines need Casa v0.399.0; an older Casa
+ignores the declaration and shows its cards as before.
+
+- The approval card of a protected call says what the call acts on. A new tool,
+  `describe_call`, is named in the manifest as `casa.describeTool`; Casa asks it while
+  it writes the card and shows its lines first. Finalize and discard show the draft's
+  customer, period and total; removing a customer shows the customer and how many
+  invoices were issued to it, with the date of the latest.
+- For finalize the lines appear only when the call carries the draft's current Ref and
+  the draft's own customer, as the tool requires. A draft that already has its number
+  shows that number.
+- A customer is shown as `Name (id)`, so two customers of one name read differently.
+- `describe_call` reads only and takes no lock. There are no lines for a call it has
+  nothing to say about: a discard of a draft that does not exist or is being finalized,
+  the removal of a customer that does not exist or still has an open draft.
+
 ## 0.3.0 — 2026-11-18
 
 Casa floor: v0.376.1 (was v0.326.0). The summary is a table that Casa shows on

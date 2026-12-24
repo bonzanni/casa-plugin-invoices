@@ -10,15 +10,23 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SERVER = ROOT / "server"
 sys.path.insert(0, str(SERVER))
 import invoices_server  # noqa: E402
-import tools  # noqa: E402,F401  (registers into invoices_server.TOOLS)
+import tools  # noqa: E402  (registers into invoices_server.TOOLS)
 
 MANIFEST = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
 PROTECTED = {"invoice_finalize", "invoice_discard", "invoice_customer_remove"}
 
 
 class TestManifest(unittest.TestCase):
-    def test_fourteen_tools(self):
-        self.assertEqual(len(invoices_server.TOOLS), 14)
+    def test_fifteen_tools(self):
+        self.assertEqual(len(invoices_server.TOOLS), 15)
+
+    def test_the_describe_tool_is_declared_and_covers_the_protected_tools(self):
+        casa = MANIFEST["casa"]
+        self.assertEqual(casa["describeTool"], "describe_call")
+        self.assertEqual(casa["resultContract"]["tools"]["describe_call"], {"result": "safe"})
+        self.assertNotIn("describe_call", PROTECTED)
+        self.assertFalse(invoices_server.TOOLS["describe_call"]["writes"])
+        self.assertEqual(set(tools.DESCRIBED), PROTECTED)
 
     def test_every_tool_declared_in_result_contract(self):
         contract = MANIFEST["casa"]["resultContract"]

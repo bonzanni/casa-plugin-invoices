@@ -193,6 +193,11 @@ def validate_company(c: dict) -> dict:
     return c
 
 
+def is_customer_id(value) -> bool:
+    """True for an id `validate_customer` accepts: the only ids a tool stores."""
+    return isinstance(value, str) and bool(_CUSTOMER_ID.match(value))
+
+
 def merge_customer(current: dict | None, patch: dict) -> dict:
     """`current` (or a new customer) updated by `patch`, then validated."""
     if current is not None and "id" in patch and patch["id"] != current.get("id"):
