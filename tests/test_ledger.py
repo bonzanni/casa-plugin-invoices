@@ -22,10 +22,31 @@ class TestLedger(unittest.TestCase):
         store.write_json("invoices/a/INV-2026-0001.json", {})
         store.write_json("invoices/b/INV-2026-0001.json", {})
         store.write_json("finalizing/b/INV-2026-0002.json", {})
-        self.assertEqual(ledger.numbers("a"), ["INV-2026-0001"])
-        self.assertEqual(sorted(ledger.numbers("b")), ["INV-2026-0001", "INV-2026-0002"])
+        self.assertEqual(ledger.issued("a"), [("INV-2026-0001", None, None)])
+        self.assertEqual(sorted(ledger.issued("b")), [("INV-2026-0001", None, None),
+                                                     ("INV-2026-0002", None, None)])
         self.assertEqual(len(ledger.invoices()), 2)
         self.assertEqual(ledger.claims(), [{"company_id": "b"}])
+
+    def test_issued_reads_the_sequence_of_invoices_and_claims(self):
+        store.write_json("invoices/a/N1.json", {"seq_year": 1000, "seq": 1})
+        store.write_json("finalizing/a/N2.json", {"seq_year": 9999, "seq": 42})
+        self.assertCountEqual(ledger.issued("a"), [("N1", 1000, 1), ("N2", 9999, 42)])
+
+    def test_a_missing_or_invalid_sequence_field_names_the_file(self):
+        bad = [{"seq": 1}, {"seq_year": 2026}, {"seq": None, "seq_year": None}]
+        bad += [{"seq": s, "seq_year": 2026} for s in (None, True, 0, -1, 1.0, "1")]
+        bad += [{"seq": 1, "seq_year": y} for y in (None, True, 999, 10000, 2026.0, "2026")]
+        for root in ("invoices", "finalizing"):
+            rel = f"{root}/a/N1.json"
+            for record in bad:
+                with self.subTest(root=root, record=record):
+                    store.write_json(rel, record)
+                    with self.assertRaisesRegex(store.StoreError, f"^{rel}: .*seq"):
+                        ledger.read(root, "a", "N1")
+                    with self.assertRaisesRegex(store.StoreError, f"^{rel}: .*seq"):
+                        ledger.issued("a")
+            store.delete(rel)
 
     def test_a_record_is_attributed_by_its_folder(self):
         store.write_json("invoices/a/N1.json", {})
@@ -98,7 +119,7 @@ class TestLedger(unittest.TestCase):
 
     def test_a_company_with_no_invoice_yet_lists_nothing(self):
         store.write_json("companies/c.json", {"id": "c"})
-        self.assertEqual((ledger.invoices("c"), ledger.claims("c"), ledger.numbers("c")), ([], [], []))
+        self.assertEqual((ledger.invoices("c"), ledger.claims("c"), ledger.issued("c")), ([], [], []))
 
     def test_company_ids_and_company(self):
         store.write_json("companies/b.json", {"id": "b"})
@@ -147,7 +168,7 @@ class TestLedger(unittest.TestCase):
         for root in ("invoices", "finalizing"):
             for rel in ("a/N1.json", "a/N1.pdf", "a/.tmp.json", "Bad/N9.json"):
                 store.write_json(f"{root}/{rel}", {})
-        self.assertEqual(ledger.numbers("a"), ["N1", "N1"])
+        self.assertEqual(ledger.issued("a"), [("N1", None, None), ("N1", None, None)])
         self.assertEqual(ledger.invoices(), [{"company_id": "a"}])
         self.assertEqual(ledger.claims(), [{"company_id": "a"}])
         with self.assertRaisesRegex(model.ValidationError, r"^no invoice N9$"):

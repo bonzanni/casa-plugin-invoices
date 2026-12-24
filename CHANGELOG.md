@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.1 — 2026-12-24
+
+Casa floor: v0.376.1 (unchanged). Fixes the nine open defects. One behaviour changed,
+see the second item.
+
+- An issued invoice records its sequence and year (`seq`, `seq_year`), and the next
+  number comes from those instead of from reading old numbers with the current
+  pattern. After a pattern change the series goes on where it was: an old number is no
+  longer read as a much higher sequence (#6), and an invoice dated in an earlier year
+  continues that year's series instead of starting it again at 1 (#7). A number that
+  already exists under another pattern is skipped, never issued twice.
+- Changed: there is one series per company and year, however the number is written.
+  `next_seq` and `last_invoice_number` can raise the next number, with a new pattern
+  too, but no longer bring it below what was already issued that year. In 0.5.0 a new
+  pattern given together with `next_seq: 1` started again at 1.
+- Invoices issued before 0.5.1 do not have the two fields and behave as in 0.5.0;
+  nothing is converted. See "Upgrading to 0.5.1" in the README before changing a
+  number pattern.
+- A number pattern being set may not start or end with a space, or hold two spaces in
+  a row: the first gave a PDF file name that differed from the number (#9), the second
+  an approval card without lines on a retry (#8). A stored pattern keeps issuing.
+- A change of a company's currency is refused while the company has open drafts, which
+  it silently re-denominated; with a currency without decimals they could no longer
+  be read, and neither could the invoice list (#12).
+- A starting number given with a null year (`next_seq` with `seq_year: null`) counts
+  for this year when the company stores no year; it was stored without effect (#14).
+- A draft whose finalize was interrupted shows and checks what was approved: its
+  summary, preview, approval card and the customer check of the retry come from the
+  approved content, not from the current company and customer. A retry is no longer
+  refused after the customer was renamed (#10), and the summary no longer shows a Ref
+  that cannot be issued (#11).
+- Tests: the PDF helper reads a stream by its declared length; it could cut the last
+  byte and fail a test at random (#13).
+
 ## 0.5.0 — 2026-12-24
 
 Casa floor: v0.376.1 (unchanged). The approval card lines need Casa v0.399.0. The

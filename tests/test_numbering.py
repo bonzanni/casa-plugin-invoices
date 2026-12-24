@@ -109,17 +109,32 @@ class TestParse(unittest.TestCase):
         self.assertIsNone(parse_seq("9{seq:2}{YYYY}", "8122026", 2026))
 
 
+def unrecorded(numbers):
+    """Invoices issued before the sequence was stored."""
+    return [(number, None, None) for number in numbers]
+
+
 class TestNext(unittest.TestCase):
     def test_first_number(self):
         self.assertEqual(next_number(P, 2026, [], NO_FLOOR), ("INV-2026-0001", 1))
 
     def test_next_after_existing(self):
         existing = ["INV-2026-0010", "INV-2026-0009", "INV-2026-0011"]
-        self.assertEqual(next_number(P, 2026, existing, NO_FLOOR), ("INV-2026-0012", 12))
+        self.assertEqual(next_number(P, 2026, unrecorded(existing), NO_FLOOR), ("INV-2026-0012", 12))
+
+    def test_recorded_and_unrecorded_sequences_count_together(self):
+        issued = [("OLD-5", 2026, 5), ("INV-2026-0099", 2025, 99),
+                  ("INV-2026-0007", None, None)]
+        self.assertEqual(next_number(P, 2026, issued, NO_FLOOR), ("INV-2026-0008", 8))
+        self.assertEqual(next_number(P, 2026, issued[:2], NO_FLOOR), ("INV-2026-0006", 6))
+
+    def test_skip_consecutive_clashes_even_with_another_year(self):
+        issued = [("INV-2026-0001", 2025, 1), ("INV-2026-0002", 2025, 2)]
+        self.assertEqual(next_number(P, 2026, issued, NO_FLOOR), ("INV-2026-0003", 3))
 
     def test_next_is_max_plus_one_not_gap_fill(self):
         existing = ["INV-2026-0001", "INV-2026-0007"]
-        self.assertEqual(next_number(P, 2026, existing, NO_FLOOR), ("INV-2026-0008", 8))
+        self.assertEqual(next_number(P, 2026, unrecorded(existing), NO_FLOOR), ("INV-2026-0008", 8))
 
     def test_floor_raises_next(self):
         floor = {"next_seq": 42, "seq_year": 2026}
@@ -128,41 +143,41 @@ class TestNext(unittest.TestCase):
     def test_floor_never_lowers(self):
         existing = ["INV-2026-%04d" % i for i in range(1, 51)]
         floor = {"next_seq": 42, "seq_year": 2026}
-        self.assertEqual(next_number(P, 2026, existing, floor), ("INV-2026-0051", 51))
+        self.assertEqual(next_number(P, 2026, unrecorded(existing), floor), ("INV-2026-0051", 51))
 
     def test_floor_equal_to_next(self):
         floor = {"next_seq": 12, "seq_year": 2026}
         existing = ["INV-2026-0011"]
-        self.assertEqual(next_number(P, 2026, existing, floor), ("INV-2026-0012", 12))
+        self.assertEqual(next_number(P, 2026, unrecorded(existing), floor), ("INV-2026-0012", 12))
 
     def test_floor_for_other_year_ignored(self):
         for seq_year in (2025, 2027, None):
             floor = {"next_seq": 42, "seq_year": seq_year}
             self.assertEqual(next_number(P, 2026, [], floor), ("INV-2026-0001", 1))
-            self.assertEqual(next_number(P, 2026, ["INV-2026-0003"], floor),
+            self.assertEqual(next_number(P, 2026, unrecorded(["INV-2026-0003"]), floor),
                              ("INV-2026-0004", 4))
 
     def test_year_rollover_resets(self):
         existing = ["INV-2026-%04d" % i for i in range(1, 12)]
         floor = {"next_seq": 12, "seq_year": 2026}
-        self.assertEqual(next_number(P, 2027, existing, floor), ("INV-2027-0001", 1))
+        self.assertEqual(next_number(P, 2027, unrecorded(existing), floor), ("INV-2027-0001", 1))
 
     def test_foreign_numbers_ignored(self):
         existing = ["LEGACY-77", "INV-2025-0900", "INV-2026-0004", "INV-2026-abcd"]
-        self.assertEqual(next_number(P, 2026, existing, NO_FLOOR), ("INV-2026-0005", 5))
+        self.assertEqual(next_number(P, 2026, unrecorded(existing), NO_FLOOR), ("INV-2026-0005", 5))
 
     def test_result_not_in_existing(self):
         # The invariant that matters: the number handed out is never one already used.
         existing = ["INV-2026-0003", "INV-2026-00004", "INV-2026-0002"]
         for floor in (NO_FLOOR, {"next_seq": 3, "seq_year": 2026},
                       {"next_seq": 4, "seq_year": 2026}):
-            number, seq = next_number(P, 2026, existing, floor)
+            number, seq = next_number(P, 2026, unrecorded(existing), floor)
             self.assertNotIn(number, existing)
             self.assertEqual(seq, 5)
 
     def test_existing_must_be_strings(self):
         with self.assertRaises(TypeError):
-            next_number(P, 2026, ["INV-2026-0001", None], NO_FLOOR)
+            next_number(P, 2026, unrecorded(["INV-2026-0001", None]), NO_FLOOR)
 
 
 if __name__ == "__main__":

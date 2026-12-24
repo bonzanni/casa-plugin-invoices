@@ -63,6 +63,12 @@ def read(root: str, company_id: str, number: str) -> dict | None:
         raise store.StoreError(f"{rel}: not the record of {number}")
     if record.get("company_id", company_id) != company_id:
         raise store.StoreError(f"{rel}: not a record of company {company_id}")
+    if "seq" in record or "seq_year" in record:
+        seq, year = record.get("seq"), record.get("seq_year")
+        if (type(seq) is not int or seq < 1
+                or type(year) is not int or not 1000 <= year <= 9999):
+            raise store.StoreError(
+                f"{rel}: set seq to a whole number from 1 and seq_year to a four-digit year")
     record["company_id"] = company_id
     return record
 
@@ -81,10 +87,13 @@ def claims(company_id: str | None = None) -> list[dict]:
     return _records("finalizing", company_id)
 
 
-def numbers(company_id: str) -> list[str]:
-    return [number for root in ("invoices", "finalizing")
+def issued(company_id: str) -> list[tuple[str, int | None, int | None]]:
+    """Numbers taken by invoices and claims, including older ones without a sequence."""
+    return [(number, record.get("seq_year"), record.get("seq"))
+            for root in ("invoices", "finalizing")
             for cid in _folders(root, company_id)
-            for number in _json_stems(f"{root}/{cid}")]
+            for number in _json_stems(f"{root}/{cid}")
+            if (record := read(root, cid, number)) is not None]
 
 
 def resolve(ref) -> tuple[str, str]:

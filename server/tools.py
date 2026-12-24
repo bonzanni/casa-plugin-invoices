@@ -169,8 +169,9 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
       "(nl-NL, de-DE, en-GB, en-US), timezone, numbering {pattern (\"INV-{YYYY}-{seq:4}\"), "
       "next_seq, seq_year}. At first setup ask for the last invoice number already used "
       "in the series and pass it as last_invoice_number; numbering then continues after it. "
-      "Changing numbering.pattern continues the current series at its next number unless "
-      "next_seq is given too.",
+      "Changing numbering.pattern continues the current series at its next number; next_seq "
+      "and last_invoice_number can raise that number, never bring it below what was already "
+      "issued that year.",
       {**COMPANY_ARG, "fields": {"type": "object", "description": "Company fields to set."},
        "last_invoice_number": {"type": "string",
                                "description": "Last number already issued, e.g. INV-2026-0041."}},
@@ -189,25 +190,31 @@ def company_set(args):
         raise ValidationError("numbering: expected an object")
     if "pattern" in num_patch:
         numbering.validate_pattern(num_patch["pattern"])
-        numbering.check_new_pattern_length(num_patch["pattern"])
+        numbering.check_new_pattern(num_patch["pattern"])
     company = model.merge_company(current, fields, cid)
+    if current is not None and company["currency"] != current["currency"]:
+        drafts = sorted(d["draft_id"] for d in _records("drafts") if d.get("company_id") == cid)
+        if drafts:
+            raise ValidationError(
+                f"currency: finalize the open drafts of company {cid} "
+                f"({', '.join(drafts)}) first, or discard those not yet being finalized")
     n = company["numbering"]
     year = _this_year(company)
-    old_pattern = (current or model.COMPANY_DEFAULTS)["numbering"]["pattern"]
-    floor_year = (current or model.COMPANY_DEFAULTS)["numbering"]["seq_year"]
+    old = (current or model.COMPANY_DEFAULTS)["numbering"]
+    old_pattern, floor_year = old["pattern"], old["seq_year"]
     if n["pattern"] != old_pattern and floor_year not in (None, year):
         # The floor is one (year, seq) pair; a pattern change would replace it.
         raise ValidationError(
             f"numbering.pattern: a starting number for {floor_year} is set; change the "
             f"pattern after issuing that year's invoices, or set last_invoice_number "
             f"for the current year first")
-    if "next_seq" in num_patch and "seq_year" not in num_patch:
+    if "next_seq" in num_patch and num_patch.get("seq_year") is None:
         n["seq_year"] = year                # a bare next_seq is for this year
+    issued = ledger.issued(cid)
     if n["pattern"] != old_pattern and "next_seq" not in num_patch:
-        # Ruling R5: carry the series forward from the old pattern's next number.
-        _number, seq = numbering.next_number(old_pattern, year, ledger.numbers(cid),
-                                             (current or model.COMPANY_DEFAULTS)["numbering"])
-        n["next_seq"], n["seq_year"] = seq, year
+        # A clash under the old pattern need not be a clash under the new one.
+        n["next_seq"] = numbering.next_seq(old_pattern, year, issued, old)
+        n["seq_year"] = year
     last = args.get("last_invoice_number")
     if last is not None:
         if not isinstance(last, str):
@@ -215,8 +222,8 @@ def company_set(args):
         n["seq_year"], seq = _year_of(n["pattern"], last.strip())
         n["next_seq"] = seq + 1
     company = model.validate_company(company)
+    next_number, _ = numbering.next_number(n["pattern"], year, issued, n)
     store.write_json(f"companies/{cid}.json", company)
-    next_number, _ = numbering.next_number(n["pattern"], year, ledger.numbers(cid), n)
     return {"company": company, "next_invoice_number": next_number}
 
 
@@ -286,6 +293,18 @@ ITEM_SCHEMA = {
 
 def _draft_company(draft: dict) -> dict:
     return _company(draft["company_id"])
+
+
+def _started(draft_id: str) -> dict | None:
+    """The open claim or issued invoice of a draft whose finalize has started: its
+    frozen content is what was approved, whatever the draft or the profiles say now.
+    Claims first: `finalize.complete` writes the invoice before it deletes the claim,
+    so a reader without the lock finds one of the two."""
+    for records in (ledger.claims, ledger.invoices):
+        for rec in records():
+            if rec.get("source_draft") == draft_id and isinstance(rec.get("content"), dict):
+                return rec
+    return None
 
 
 def _issued(ref) -> dict:
@@ -418,6 +437,10 @@ def invoice_get(args):
     if isinstance(key, str) and "/" not in key and "\x00" not in key:
         draft = store.read_json(f"drafts/{_key(key, 'id')}.json")
         if draft is not None:
+            started = _started(key)
+            if started is not None:
+                content = started["content"]
+                return invoice.render_summary(draft, content, invoice.compute_ref(content))
             return _summary(draft, _draft_company(draft), _customer(draft["customer_id"]))
     try:
         return _invoice_view(_issued(key))
@@ -499,33 +522,42 @@ def _write_outbox(name: str, data: bytes) -> str:
 @tool("invoice_preview",
       "Render the draft as a PDF marked DRAFT into Casa's media outbox and return its "
       "path, for send_media in the chat.",
-      {"draft_id": {"type": "string"}}, ("draft_id",))
+      {"draft_id": {"type": "string"}}, ("draft_id",), writes=True)
 def invoice_preview(args):
     draft = _draft(args["draft_id"])
-    content = _content(draft, _draft_company(draft), _customer(draft["customer_id"]))
+    started = _started(args["draft_id"])
+    content = (started["content"] if started is not None else
+               _content(draft, _draft_company(draft), _customer(draft["customer_id"])))
     data = invoice_pdf.render_invoice(content, None, draft=True)
     name = f"invoice-draft-{draft['draft_id']}-{secrets.token_hex(3)}.pdf"
     return f"Path: {_write_outbox(name, data)}"
 
 
+def _names_customer(given, cid: str, name: str) -> bool:
+    """`given` is that customer's id or name (trimmed, any case)."""
+    norm = given.strip().casefold() if isinstance(given, str) else None
+    return norm in (cid.casefold(), name.strip().casefold())
+
+
 def _check_finalize_customer(draft_id: str, given) -> None:
     """The `customer` shown on the approval card must be the draft's (id or
-    name, trimmed, any case); for an issued draft, the issued invoice's."""
-    draft = store.read_json(f"drafts/{draft_id}.json")
-    if draft is not None:
+    name, trimmed, any case); once its finalize has started, the approved one."""
+    started = _started(draft_id)
+    if started is not None:
+        cid, name = started["content"]["customer_id"], started["content"]["customer"]["name"]
+        outcome = (f"It already has number {started['invoice_number']}; finalize it again "
+                   "with that customer.")
+    else:
+        draft = store.read_json(f"drafts/{draft_id}.json")
+        if draft is None:
+            return                      # finalize reports the missing draft
         cid = draft["customer_id"]
         name = (store.read_json(f"customers/{cid}.json") or {}).get("name") or cid
-    else:
-        found = [r["content"] for r in ledger.invoices() + ledger.claims()
-                 if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
-        if not found:
-            return                      # finalize reports the missing draft
-        cid, name = found[0]["customer_id"], found[0]["customer"]["name"]
-    norm = given.strip().casefold() if isinstance(given, str) else None
-    if norm not in (cid.casefold(), name.strip().casefold()):
+        outcome = "Nothing was issued."
+    if not _names_customer(given, cid, name):
         raise ValidationError(
             f"customer: {given!r} is not the customer of draft {draft_id}; it is for "
-            f"{name} ({cid}). Nothing was issued.")
+            f"{name} ({cid}). {outcome}")
 
 
 @tool("invoice_finalize",
@@ -669,18 +701,20 @@ def _invoice_lines(sender: str, customer: str, period, total: str, number=None) 
 
 def _describe_finalize(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    issued = [r for r in ledger.invoices() + ledger.claims()
-              if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
-    if issued:                          # finalize hands that invoice back
-        content, number = issued[0]["content"], issued[0]["invoice_number"]
-        company_id = issued[0]["company_id"]
+    started = _started(draft_id)
+    if started is not None:             # finalize hands that invoice back
+        content, number = started["content"], started["invoice_number"]
+        company_id = started["company_id"]
     else:
         draft, number = _draft(draft_id), None
         company_id = draft["company_id"]
         content = _content(draft, _company(company_id), _customer(draft["customer_id"]))
-    if invoice.compute_ref(content) != args.get("approval_ref"):
+    # The Ref and the customer are checked against the content shown, from one reading:
+    # the card takes no lock, and a second lookup could find a claim the first did not.
+    if (invoice.compute_ref(content) != args.get("approval_ref")
+            or not _names_customer(args.get("customer"), content["customer_id"],
+                                   content["customer"]["name"])):
         return []
-    _check_finalize_customer(draft_id, args.get("customer"))
     company = content["company"]
     return _invoice_lines(_named(company["name"], company_id),
                           _named(content["customer"]["name"], content["customer_id"]),

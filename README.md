@@ -136,7 +136,11 @@ reads and is not meant for a conversation. An older Casa ignores the declaration
   leaves a gap.
 - The files are the truth: the next number is one past the company's highest issued
   number of the year, and never below the floor set at setup (the last number you
-  already used).
+  already used). `next_seq` and `last_invoice_number` can raise the next number, with a
+  new pattern too, but never bring it below what was already issued that year. A
+  number that already exists, written by an earlier pattern (of any year), is never
+  issued again: the series moves on to the next free one, so a year can then start
+  past 1.
 - Finalize runs under a lock shared by every session and writes a recoverable claim
   first; if it is interrupted, the next finalize completes that invoice before
   assigning any new number. Finalizing the same draft twice returns the same invoice.
@@ -151,10 +155,23 @@ atomically and durably:
 | `companies/<id>.json` | One file per sender company: profile and numbering |
 | `customers/<id>.json` | One file per customer |
 | `drafts/<draft_id>.json` | Open drafts |
-| `invoices/<company>/<number>.json` | Issued invoices, immutable, with a snapshot of the company and customer details as issued |
+| `invoices/<company>/<number>.json` | Immutable issued invoice with its sequence (`seq`), invoice year (`seq_year`) and a snapshot of the company and customer details as issued |
 | `invoices/<company>/<number>.pdf` | The issued PDF, kept permanently |
-| `finalizing/<company>/<number>.json` | Present only while a finalize is in flight |
+| `finalizing/<company>/<number>.json` | Claim with the same `seq` and `seq_year`, present only while a finalize is in flight |
 | `templates/email.md` | Optional override of the shipped email template |
+
+## Upgrading to 0.5.1
+
+Invoices issued before 0.5.1 lack `seq` and `seq_year`. This matters only if you
+change the number pattern. Before changing it, add both fields by hand to each
+older invoice's JSON record at the top level, using the original sequence and
+invoice year (for example, `"seq": 12, "seq_year": 2025`). Otherwise two limits apply.
+
+- The new pattern can read digits in an old number as part of the sequence and skip unused numbers.
+- A year other than the current one can restart at 1 if the new pattern matches none of its old numbers.
+
+For such invoices a `next_seq` given together with the new pattern can also start the
+current year below what was already issued.
 
 ## Upgrading from 0.4.0
 

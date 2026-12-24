@@ -1,15 +1,15 @@
 # server/numbering.py
 """Invoice number pattern: render, parse, and the next-number rule (spec 5.3).
 
-Pure: no file access. The caller passes every number the company already issued
+Pure: no file access. The caller passes each number and its recorded year and sequence
 (from its own folders under ``invoices/`` and ``finalizing/``) and the company's
 ``numbering`` floor.
 
 A pattern holds ``{YYYY}`` and ``{seq:N}`` (N = 1..9, zero padding) exactly
 once each; every other character is literal text. For a fixed year the number
 is therefore ``prefix + digits + suffix`` with fixed prefix and suffix, so
-parsing is a plain prefix/suffix check and can never mistake one number for
-another.
+parsing is a plain prefix/suffix check. Only older records need parsing, since
+the current pattern may differ from the one used to issue the number.
 """
 import re
 
@@ -56,10 +56,12 @@ def _year_text(year):
 MAX_LITERAL = 20               # with {YYYY} and {seq:9}: numbers of at most ~33 characters
 
 
-def check_new_pattern_length(pattern: str) -> None:
-    """For a pattern being set: its literal text is at most MAX_LITERAL
-    characters. Only checked on set, so a pattern stored before the limit keeps
-    issuing (next_number validates the stored pattern on every finalize)."""
+def check_new_pattern(pattern: str) -> None:
+    """Check length and spacing only on set so older patterns keep issuing."""
+    if pattern.startswith(" ") or pattern.endswith(" ") or "  " in pattern:
+        raise ValidationError(
+            "numbering.pattern: use single spaces between parts only "
+            "(the pattern cannot start or end with a space or contain two spaces in a row)")
     if len(_TOKEN.sub("", pattern)) > MAX_LITERAL:
         raise ValidationError(
             f"numbering.pattern: at most {MAX_LITERAL} characters besides {{YYYY}} and "
@@ -112,13 +114,32 @@ def parse_seq(pattern: str, number: str, year: int) -> int | None:
     return int(digits)
 
 
-def next_number(pattern: str, year: int, existing: list[str], floor: dict) -> tuple[str, int]:
-    """Max seq issued for ``year`` + 1, raised to ``floor["next_seq"]`` when the
-    floor belongs to that year. Returns ``(number, seq)``."""
+def next_seq(pattern: str, year: int, issued: list[tuple[str, int | None, int | None]],
+             floor: dict) -> int:
+    """The year's next sequence before checking for clashes under this pattern."""
     validate_pattern(pattern)
     _year_text(year)
-    seqs = [s for s in (parse_seq(pattern, n, year) for n in existing) if s is not None]
-    seq = max(seqs, default=0) + 1
+    highest = 0
+    for number, seq_year, seq in issued:
+        if seq is None:
+            seq = parse_seq(pattern, number, year)
+        elif seq_year != year:
+            continue
+        if seq is not None:
+            highest = max(highest, seq)
+    seq = highest + 1
     if floor["seq_year"] == year:
         seq = max(seq, floor["next_seq"])
-    return render(pattern, year, seq), seq
+    return seq
+
+
+def next_number(pattern: str, year: int, issued: list[tuple[str, int | None, int | None]],
+                floor: dict) -> tuple[str, int]:
+    """Skip numbers already taken under another pattern, even in another year."""
+    seq = next_seq(pattern, year, issued, floor)
+    taken = {number for number, _, _ in issued}
+    number = render(pattern, year, seq)
+    while number in taken:
+        seq += 1
+        number = render(pattern, year, seq)
+    return number, seq

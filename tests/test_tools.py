@@ -14,8 +14,11 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SERVER = ROOT / "server"
 sys.path.insert(0, str(SERVER))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import finalize  # noqa: E402
 import invoices_server  # noqa: E402
+import ledger  # noqa: E402
+import pdfparse  # noqa: E402
 import store  # noqa: E402
 import tools  # noqa: E402,F401
 
@@ -113,6 +116,17 @@ class ToolsTestBase(unittest.TestCase):
         return self.ok_json("invoice_finalize",
                             {"draft_id": draft, "customer": "Acme Biotech B.V.", "approval_ref": ref})
 
+    def interrupt(self, step, draft, ref):
+        """A finalize of the draft that stops right after `step`."""
+        def stop(at):
+            if at == step:
+                raise RuntimeError("interrupted")
+        with mock.patch.object(finalize, "_STEP_HOOK", stop):
+            self.assertEqual(self.fails("invoice_finalize", {
+                "draft_id": draft, "customer": "acme", "approval_ref": ref}),
+                "error: RuntimeError: interrupted")
+        self.assertTrue(store.exists(f"drafts/{draft}.json"))
+
 
 class TestFlow(ToolsTestBase):
     def test_setup_then_like_last_time_flow(self):
@@ -175,18 +189,60 @@ class TestFlow(ToolsTestBase):
         for wrong in ("Globex", "globex", "Acme Biotech", ""):
             text = self.fails("invoice_finalize", {"draft_id": draft, "customer": wrong,
                                                    "approval_ref": ref})
-            self.assertIn("Acme Biotech B.V.", text)
+            self.assertTrue(text.endswith("it is for Acme Biotech B.V. (acme). Nothing was issued."), text)
             self.assertEqual(store.listdir("invoices/example"), [])
             self.assertEqual(store.listdir("finalizing/example"), [])
         pkg = self.ok_json("invoice_finalize", {"draft_id": draft,
                                                 "customer": "  acme biotech b.v. ",
                                                 "approval_ref": ref})
         # A retry of the issued draft is checked against the issued invoice.
-        self.fails("invoice_finalize", {"draft_id": draft, "customer": "Globex",
-                                        "approval_ref": ref})
+        text = self.fails("invoice_finalize", {"draft_id": draft, "customer": "Globex",
+                                               "approval_ref": ref})
+        self.assertTrue(text.endswith("it is for Acme Biotech B.V. (acme). It already has number "
+                                      "INV-2026-0001; finalize it again with that customer."), text)
         again = self.ok_json("invoice_finalize", {"draft_id": draft, "customer": "ACME",
                                                   "approval_ref": ref})
         self.assertEqual(again["invoice_number"], pkg["invoice_number"])
+
+    def test_a_retry_after_a_rename_returns_the_invoice_already_numbered(self):
+        self.setup_company()
+        for n, step in enumerate(("finalizing", "invoice"), start=1):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                pkg = self.finalize(draft, ref)             # under the name approved
+                self.assertEqual(pkg["invoice_number"], f"INV-2026-000{n}")
+                self.assertEqual(pkg["total"], "10596.99")
+                self.assertEqual([name for name in store.listdir("invoices/example")
+                                  if name.endswith(".json")],
+                                 [f"INV-2026-000{i}.json" for i in range(1, n + 1)])
+                self.assertEqual(store.listdir("finalizing/example"), [])
+                self.assertFalse(store.exists(f"drafts/{draft}.json"))
+
+    def test_a_retry_after_a_rename_refuses_a_customer_that_was_not_approved(self):
+        self.setup_company()
+        for n, step in enumerate(("finalizing", "invoice"), start=1):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                for wrong in ("Renamed B.V.", "Globex", ""):
+                    text = self.fails("invoice_finalize", {
+                        "draft_id": draft, "customer": wrong, "approval_ref": ref})
+                    self.assertTrue(text.endswith(
+                        f"it is for Acme Biotech B.V. (acme). It already has number "
+                        f"INV-2026-000{n}; finalize it again with that customer."), text)
+                self.ok("invoice_finalize",
+                        {"draft_id": draft, "customer": "ACME", "approval_ref": ref})
+
+    def test_finalize_of_an_unknown_draft_says_so(self):
+        self.setup_company()
+        self.assertEqual(self.fails("invoice_finalize", {
+            "draft_id": "ZZZZ", "customer": "acme", "approval_ref": "0" * 32}),
+            "error: no draft ZZZZ")
 
     def test_finalize_is_idempotent(self):
         self.setup_company()
@@ -364,6 +420,25 @@ class TestCompanies(ToolsTestBase):
         self.assertEqual(store.read_json("companies/example.json"), first)
         self.assertEqual(store.listdir("companies"), ["example.json", "second.json"])
 
+    def test_currency_change_waits_for_this_companys_open_drafts(self):
+        self.setup_company()
+        self.setup_second()
+        self.setup_customer()
+        drafts = [self.new(company="example", items=ITEMS)[0] for _ in range(2)]
+        other, _ = self.new(company="second", items=ITEMS)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"currency": "eur"}})
+        before = store.read_json("companies/example.json")
+        change = {"company": "example", "fields": {"currency": "USD"}}
+        text = self.fails("invoice_company_set", change)
+        self.assertIn("currency", text)
+        self.assertIn("first, or discard those not yet being finalized", text)
+        self.assertNotIn(other, text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+        for draft in drafts:
+            self.assertIn(draft, text)
+            self.ok("invoice_discard", {"draft_id": draft})
+        self.assertEqual(self.ok_json("invoice_company_set", change)["company"]["currency"], "USD")
+
     def test_a_new_company_takes_nothing_from_the_first(self):
         self.setup_company()
         text = self.fails("invoice_company_set",
@@ -402,6 +477,63 @@ class TestCompanies(ToolsTestBase):
         for cid, seq in (("example", 13), ("second", 4)):
             r = self.ok_json("invoice_company_set", {"company": cid, "fields": {}})
             self.assertEqual(r["next_invoice_number"], f"INV-{year}-{seq:04}")
+
+    def test_invalid_issued_sequence_blocks_company_update_before_writing(self):
+        self.setup_company()
+        before = store.read_json("companies/example.json")
+        store.write_json("invoices/example/N1.json", {"seq": 1})
+        text = self.fails("invoice_company_set", {"company": "example", "fields": {"bank": "Other"}})
+        self.assertIn("invoices/example/N1.json", text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+
+    def set_pattern(self, pattern):
+        return self.ok_json("invoice_company_set", {
+            "company": "example", "fields": {"numbering": {"pattern": pattern}}})
+
+    def issue_number(self, year):
+        draft = self.new(items=ITEMS, invoice_date=f"{year}-01-15", **{"from": "none"})
+        return self.finalize(*draft)["invoice_number"]
+
+    def test_pattern_change_does_not_count_a_literal_digit_as_sequence(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-1{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-11")
+        self.set_pattern("{YYYY}-{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-2")
+
+    def test_pattern_change_continues_each_invoice_year(self):
+        self.setup_company()
+        self.setup_customer()
+        self.assertEqual(self.issue_number(2025), "INV-2025-0001")
+        self.assertEqual(self.issue_number(self.year), f"INV-{self.year}-0001")
+        self.set_pattern("B{YYYY}-{seq:4}")
+        self.assertEqual(self.issue_number(2025), "B2025-0002")
+        self.assertEqual(self.issue_number(self.year), f"B{self.year}-0002")
+
+    def test_pattern_change_skips_a_clash_without_overwriting_files(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-{seq:1}2")
+        first = self.issue_number(self.year)
+        self.assertEqual(first, f"{self.year}-12")
+        paths = [pathlib.Path(store.path(f"invoices/example/{first}.{ext}")) for ext in ("json", "pdf")]
+        before = [path.read_bytes() for path in paths]
+        out = self.set_pattern("{YYYY}-1{seq:1}")
+        self.assertEqual(out["next_invoice_number"], f"{self.year}-13")
+        second = self.issue_number(self.year)
+        self.assertEqual(second, f"{self.year}-13")
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        self.assertEqual(store.read_json(f"invoices/example/{second}.json").get("seq"), 3)
+
+    def test_pattern_change_does_not_carry_over_a_clash(self):
+        self.setup_company()
+        self.setup_customer()
+        self.set_pattern("{YYYY}-{seq:1}2")
+        self.assertEqual(self.issue_number(self.year), f"{self.year}-12")
+        self.set_pattern("{YYYY}-1{seq:1}")
+        self.set_pattern("B{YYYY}-{seq:1}")
+        self.assertEqual(self.issue_number(self.year), f"B{self.year}-2")
 
     def test_a_pattern_change_counts_an_open_claim(self):
         self.setup_company()
@@ -480,6 +612,23 @@ class TestCompanies(ToolsTestBase):
         out = self.ok_json("invoice_company_set", {"company": "example", "fields": {}})
         self.assertEqual(out["next_invoice_number"], f"INV-{self.year}-0042")
 
+    def test_next_seq_with_null_year_defaults_to_this_year_without_a_stored_year(self):
+        self.setup_company()
+        for cid, fields in (("example", {}), ("second", COMPANY)):
+            with self.subTest(company=cid):
+                out = self.ok_json("invoice_company_set", {"company": cid, "fields": {
+                    **fields, "numbering": {"next_seq": 42, "seq_year": None}}})
+                self.assertEqual(out["company"]["numbering"]["seq_year"], self.year)
+                self.assertEqual(out["next_invoice_number"], f"INV-{self.year}-0042")
+
+    def test_null_year_with_next_seq_preserves_another_years_starting_number(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year - 1}-0007")
+        before = store.read_json("companies/example.json")
+        text = self.fails("invoice_company_set", {"company": "example", "fields": {
+            "numbering": {"next_seq": 42, "seq_year": None}}})
+        self.assertIn("numbering.seq_year: cannot be cleared", text)
+        self.assertEqual(store.read_json("companies/example.json"), before)
+
     def test_the_setup_gate_needs_a_company(self):
         refused = "error: Set up a company first (invoice_company_set)"
         store.write_json("company.json", COMPANY)           # not where companies live
@@ -545,6 +694,27 @@ class TestCompany(ToolsTestBase):
         self.assertIn("at most 20 characters", text)
         self.assertFalse(store.exists("companies/example.json"))
 
+    def test_pattern_spaces_refused_only_when_set(self):
+        self.setup_company()
+        self.setup_customer()
+        for pattern in (" {YYYY}-{seq:1}", "{YYYY}-{seq:1} ", "{YYYY}  {seq:1}"):
+            with self.subTest(pattern=pattern):
+                text = self.fails("invoice_company_set", {
+                    "company": "example", "fields": {"numbering": {"pattern": pattern}}})
+                self.assertIn("numbering.pattern", text)
+                self.assertIn("start or end with a space", text)
+                self.assertIn("two spaces in a row", text)
+        self.ok("invoice_company_set", {
+            "company": "example", "fields": {"numbering": {"pattern": "{YYYY} {seq:1}"}}})
+        draft = self.new(items=ITEMS, invoice_date="2025-01-15")
+        self.assertEqual(self.finalize(*draft)["invoice_number"], "2025 1")
+        company = store.read_json("companies/example.json")
+        company["numbering"]["pattern"] = " {YYYY}  {seq:1} "
+        store.write_json("companies/example.json", company)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"bank": "Other Bank"}})
+        draft = self.new(items=ITEMS, invoice_date="2026-01-15")
+        self.assertEqual(self.finalize(*draft)["invoice_number"], " 2026  1 ")
+
     def test_pattern_change_carries_series_forward(self):
         self.setup_company()
         self.setup_customer()
@@ -585,11 +755,51 @@ class TestCompany(ToolsTestBase):
         self.assertEqual(out["company"]["numbering"]["seq_year"], year)
         self.assertEqual(out["next_invoice_number"], f"INV-{year}-0042")
 
+    def test_next_seq_for_last_year_starts_that_years_series_only(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        out = self.ok_json("invoice_company_set", {"company": "example", "fields": {
+            **COMPANY, "numbering": {"next_seq": 5, "seq_year": year - 1}}})
+        self.assertEqual(out["company"]["numbering"],
+                         {"pattern": "INV-{YYYY}-{seq:4}", "next_seq": 5, "seq_year": year - 1})
+        self.assertEqual(out["next_invoice_number"], f"INV-{year}-0001")
+        self.setup_customer()
+        draft, ref = self.new(items=ITEMS, invoice_date=f"{year - 1}-12-15")
+        self.assertEqual(self.finalize(draft, ref)["invoice_number"], f"INV-{year - 1}-0005")
+
+    def test_the_stored_pattern_sent_again_keeps_another_years_starting_number(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        numbering = self.setup_company(
+            last_invoice_number=f"INV-{year - 1}-0041")["company"]["numbering"]
+        self.assertEqual((numbering["next_seq"], numbering["seq_year"]), (42, year - 1))
+        out = self.ok_json("invoice_company_set", {"company": "example", "fields": {
+            "numbering": {"pattern": numbering["pattern"]}}})
+        self.assertEqual(out["company"]["numbering"], numbering)
+        self.assertEqual(out["next_invoice_number"], f"INV-{year}-0001")
+
     def test_pattern_change_with_explicit_next_seq(self):
         self.setup_company()
         out = self.ok_json("invoice_company_set", {"company": "example", "fields": {"numbering": {
             "pattern": "F{YYYY}.{seq:3}", "next_seq": 7}}})
         self.assertEqual(out["company"]["numbering"]["next_seq"], 7)
+
+    def test_a_starting_number_with_a_new_pattern_never_lowers_the_series(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        self.setup_company()
+        self.setup_second()
+        self.setup_customer()
+        new = {"pattern": "B{YYYY}-{seq:4}"}
+
+        def issue(cid):
+            return self.finalize(*self.new(company=cid, items=ITEMS, invoice_date=f"{year}-01-15"))
+        for cid, change in (
+                ("example", {"fields": {"numbering": {**new, "next_seq": 1}}}),
+                ("second", {"fields": {"numbering": new}, "last_invoice_number": f"B{year}-0001"})):
+            with self.subTest(cid):
+                for _ in range(3):
+                    issue(cid)
+                out = self.ok_json("invoice_company_set", {"company": cid, **change})
+                self.assertEqual(out["next_invoice_number"], f"B{year}-0004")
+                self.assertEqual(issue(cid)["invoice_number"], f"B{year}-0004")
 
     def test_company_get_and_partial_update(self):
         self.assertIn("invoice_company_set", self.ok("invoice_company_get"))
@@ -676,6 +886,49 @@ class TestDrafts(ToolsTestBase):
             {"op": "remove_item", "id": "nope"}]})
         self.assertIn("nope", bad)
 
+    def test_get_shows_what_was_approved_once_a_finalize_has_started(self):
+        for step in ("finalizing", "invoice"):
+            with self.subTest(step):
+                self.setup_company()
+                summary = self.ok("invoice_new", {"customer": "acme", "items": ITEMS,
+                                                  "invoice_date": "2026-11-30"})
+                draft, ref = self.draft_and_ref(summary)
+                self.interrupt(step, draft, ref)
+                self.ok("invoice_company_set", {"company": "example",
+                                                "fields": {"name": "Renamed B.V."}})
+                shown = self.ok("invoice_get", {"id": draft})
+                self.assertIn("From: Example Holding B.V. (example)", shown)
+                self.assertEqual(shown, summary)
+                self.assertEqual(self.finalize(*self.draft_and_ref(shown))["total"], "10596.99")
+
+    def test_a_record_without_content_is_not_a_started_finalize(self):
+        summary = self.ok("invoice_new", {"customer": "acme", "items": ITEMS})
+        draft, _ = self.draft_and_ref(summary)
+        store.write_json("invoices/example/INV-2026-0011.json", {**LEGACY, "source_draft": draft})
+        self.assertEqual(self.ok("invoice_get", {"id": draft}), summary)
+
+    def test_a_draft_not_started_follows_the_profile_while_another_is_interrupted(self):
+        started, started_ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        draft, old_ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        self.interrupt("invoice", started, started_ref)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"name": "Renamed B.V."}})
+        self.setup_customer(name="New Name B.V.")
+        shown = self.ok("invoice_get", {"id": draft})
+        self.assertIn("From: Renamed B.V. (example)", shown)
+        self.assertIn("New Name B.V.", shown)
+        texts = self.preview_texts(draft)
+        self.assertIn("New Name B.V.", texts)
+        self.assertNotIn("Acme Biotech B.V.", texts)
+        ref = self.draft_and_ref(shown)[1]
+        self.assertNotEqual(ref, old_ref)
+        call = {"draft_id": draft, "customer": "New Name B.V.", "approval_ref": ref}
+        lines = self.ok_json("describe_call", {"tool": "invoice_finalize", "arguments": call})["lines"]
+        self.assertEqual([row["value"] for row in lines], [
+            "Renamed B.V. (example)", "New Name B.V. (acme)", "€ 10.596,99"])
+        self.assertIn("it is for New Name B.V. (acme)", self.fails(
+            "invoice_finalize", {**call, "customer": "Acme Biotech B.V."}))
+        self.assertEqual(self.ok_json("invoice_finalize", call)["invoice_number"], "INV-2026-0002")
+
     def test_edit_and_discard_refuse_locked_draft(self):
         draft, _ = self.new(items=ITEMS)
         with mock.patch.object(finalize, "is_draft_locked", return_value=True):
@@ -700,6 +953,44 @@ class TestDrafts(ToolsTestBase):
         with open(path, "rb") as f:
             self.assertTrue(f.read().startswith(b"%PDF"))
         self.assertEqual([n for n in os.listdir(self.outbox) if n.endswith(".part")], [])
+
+    def preview_texts(self, draft):
+        path = self.ok("invoice_preview", {"draft_id": draft}).removeprefix("Path: ")
+        with open(path, "rb") as f:
+            return [t["text"] for t in pdfparse.texts(f.read())]
+
+    def test_preview_shows_what_was_approved_once_a_finalize_has_started(self):
+        for step in ("finalizing", "invoice"):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                approved = self.preview_texts(draft)
+                self.assertIn("Acme Biotech B.V.", approved)
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                self.assertEqual(self.preview_texts(draft), approved)
+                self.finalize(draft, ref)       # or the next round would stop in this claim
+
+    def test_preview_shows_what_was_approved_when_the_finalize_completes_meanwhile(self):
+        # A reader without the lock (the approval card uses the same lookup): another
+        # call may complete the claim between its reads.
+        draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        approved = self.preview_texts(draft)
+        self.interrupt("finalizing", draft, ref)
+        self.setup_customer(name="Renamed B.V.")
+        meanwhile = [finalize.resume_pending]
+
+        def then_complete(read):
+            def run(*args):
+                found = read(*args)
+                if meanwhile:
+                    meanwhile.pop()()
+                return found
+            return run
+        with (mock.patch.object(ledger, "claims", then_complete(ledger.claims)),
+              mock.patch.object(ledger, "invoices", then_complete(ledger.invoices))):
+            self.assertEqual(self.preview_texts(draft), approved)
+        self.assertEqual(store.listdir("finalizing/example"), [])       # it did complete
 
     def test_list_and_get_with_legacy(self):
         store.write_json(f"invoices/example/{LEGACY['invoice_number']}.json", LEGACY)
@@ -1156,6 +1447,8 @@ class TestSenders(ToolsTestBase):
             for cid in ("example", "second"):
                 rows = self.ok_json("invoice_list", {"company": cid})[kind]
                 self.assertEqual(rows, [r for r in out[kind] if r["company_id"] == cid])
+        draft = next(d for d in out["drafts"] if d["company_id"] == "example")
+        self.ok("invoice_discard", {"draft_id": draft["draft_id"]})
         self.ok("invoice_company_set", {"company": "example",
                                         "fields": {"currency": "USD", "name": "Changed"}})
         row = self.ok_json("invoice_list", {"company": "example"})["invoices"][0]
