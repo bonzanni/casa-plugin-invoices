@@ -146,7 +146,8 @@ def finalize(draft_id: str, approval_ref: str, plugin_root: str) -> dict:
                 # The id was drawn again for a new draft: never hand back the
                 # old invoice as if it were the newly approved one.
                 raise RefMismatch(
-                    f"draft {draft_id} was already issued as {rec['invoice_number']} "
+                    f"draft {draft_id} was already issued as "
+                    f"{rec['company_id']}/{rec['invoice_number']} "
                     "with different content; create a new draft")
             return package(rec["company_id"], rec["invoice_number"])
 
@@ -214,7 +215,7 @@ def package(company_id: str, number: str) -> dict:
         pub = casa_handoff.publish(PRODUCER, f"{n}.pdf", data=data)
     except casa_handoff.HandoffError as exc:
         raise PublishError(
-            f"{n}: the invoice is issued; call invoice_package to publish it "
+            f"{company_id}/{n}: the invoice is issued; call invoice_package to publish it "
             f"again (the handoff failed: {exc})") from exc
     content = rec["content"]
     return {

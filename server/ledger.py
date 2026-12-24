@@ -46,8 +46,11 @@ def _records(root: str, company_id: str | None) -> list[dict]:
     for cid in _folders(root, company_id):
         folder = f"{root}/{cid}"
         for number in _json_stems(folder):
-            record = store.read_json(f"{folder}/{number}.json")
+            rel = f"{folder}/{number}.json"
+            record = store.read_json(rel)
             if record is not None:  # A claim can disappear between listing and reading.
+                if not isinstance(record, dict):
+                    raise store.StoreError(f"{rel}: not an invoice record")
                 record["company_id"] = cid
                 records.append(record)
     return records

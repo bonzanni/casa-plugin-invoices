@@ -36,6 +36,14 @@ class TestLedger(unittest.TestCase):
         self.assertIsNone(store.read_json("invoices/a/N1.json").get("company_id"))
         self.assertEqual(store.read_json("invoices/a/N2.json")["company_id"], "b")
 
+    def test_a_file_that_is_not_an_invoice_record_is_named(self):
+        for root, listing in (("invoices", ledger.invoices), ("finalizing", ledger.claims)):
+            with self.subTest(root=root):
+                store.write_json(f"{root}/a/N1.json", [])
+                with self.assertRaisesRegex(store.StoreError,
+                                            f"{root}/a/N1.json: not an invoice record"):
+                    listing()
+
     def test_a_bare_number_one_company_has_resolves(self):
         store.write_json("invoices/a/INV-2026-0007.json", {})
         self.assertEqual(ledger.resolve("INV-2026-0007"), ("a", "INV-2026-0007"))

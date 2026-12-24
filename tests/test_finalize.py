@@ -484,6 +484,19 @@ class TestFinalize(FinalizeTestBase):
         self.assertEqual(self.files("finalizing/example"), ["INV-2026-0001.json"])
         self.assertTrue(store.exists(f"drafts/{a}.json"))
 
+    def test_resume_refuses_the_same_content_issued_from_another_draft(self):
+        a, ref_a = self.new_draft()
+        self.crash_at("finalizing")
+        with self.assertRaises(Crash):
+            self.finalize(a, ref_a)
+        finalize._STEP_HOOK = None
+        claim = store.read_json("finalizing/example/INV-2026-0001.json")
+        store.write_json("invoices/example/INV-2026-0001.json", {**claim, "source_draft": "ZZZZ"})
+        with self.assertRaises(store.StoreError):
+            finalize.resume_pending()
+        self.assertEqual(self.files("finalizing/example"), ["INV-2026-0001.json"])
+        self.assertTrue(store.exists(f"drafts/{a}.json"))
+
     def test_finalize_same_draft_twice_returns_same_package(self):
         draft_id, ref = self.new_draft()
         first = self.finalize(draft_id, ref)
@@ -504,7 +517,7 @@ class TestFinalize(FinalizeTestBase):
         self.assertNotEqual(ref_new, ref_a)
         with self.assertRaises(finalize.RefMismatch) as cm:
             self.finalize(a, ref_new)
-        self.assertIn("INV-2026-0001", str(cm.exception))
+        self.assertIn("already issued as example/INV-2026-0001 ", str(cm.exception))
         self.assertIn("new draft", str(cm.exception))
         self.assertEqual(self.files("invoices/example"), ["INV-2026-0001.json", "INV-2026-0001.pdf"])
         self.assertEqual(store.read_json(f"drafts/{a}.json"), d)
@@ -650,7 +663,7 @@ class TestFinalize(FinalizeTestBase):
             with self.assertRaises(finalize.PublishError) as cm:
                 self.finalize(draft_id, ref)
         self.assertIn("invoice_package", str(cm.exception))
-        self.assertIn("issued", str(cm.exception))
+        self.assertIn("example/INV-2026-0001: the invoice is issued", str(cm.exception))
         self.assert_complete("example", "INV-2026-0001", draft_id)
         self.assertEqual(self.files("finalizing/example"), [])
         # Retrying finalize, or invoice_package, publishes it.
