@@ -92,6 +92,27 @@ again (`invoice_package`) republishes the stored PDF and returns the same packag
 Finalize, discarding a draft and removing a customer are protected: Casa shows you
 an approval button before they run.
 
+Under **Casa v0.399.0 or later** that approval card says what the call acts on, in
+the plugin's own words, directly under its summary. The manifest names `describe_call` as
+`casa.describeTool`, and Casa asks it while it writes the card:
+
+- finalize and discard: `Customer: Acme B.V. (acme)`, `Period: December 2026`,
+  `Total: € 10.527,00`. For finalize the lines appear only when the call's
+  `approval_ref` is the draft's current one and its `customer` is the draft's, the
+  two things the tool itself checks, so the total on the card is the total of what
+  would be issued. A draft that already has its number shows it, with the period,
+  on an `Invoice` line in place of the period line;
+- removing a customer: `Customer: Acme B.V. (acme)` and `Invoices: 12 issued, the
+  latest dated 2026-11-30` (or `none issued`).
+
+A customer is always shown with its id, which no edit changes; the name is the one
+last saved. There are no lines, and the card then reads as it did before, when a
+discard names a draft that does not exist or is being finalized, when the customer to
+remove does not exist or still has an open draft, and for anything the plugin cannot
+show exactly as stored. The lines say what the record was when the card was written;
+the approval covers the call's arguments. `describe_call` only reads and is not meant
+for a conversation. An older Casa ignores the declaration.
+
 ## Numbering
 
 - Pattern with `{YYYY}` and `{seq:N}` tokens, default `INV-{YYYY}-{seq:4}`. One series
