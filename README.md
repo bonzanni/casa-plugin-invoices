@@ -1,6 +1,6 @@
 # invoices
 
-Invoicing for [Casa](https://github.com/bonzanni/ha-casa-app): your company and your
+Invoicing for [Casa](https://github.com/bonzanni/ha-casa-app): your companies and your
 customers, invoice drafts reused from the previous invoice, numbered invoices with a
 PDF rendered in-process, and a filled email ready to send. Everything is configured by
 talking to the agent.
@@ -14,13 +14,18 @@ used n8n for the PDF and the email.
 
 ## What it does
 
-- One sender profile (your company) and any number of customers, each with billing
-  details, VAT handling and the email recipients (to, cc, bcc) for their invoices.
+- One or more sender companies, each with its own profile and its own invoice number
+  series, and one customer list they share. Each customer has billing details, VAT
+  handling and the email recipients (to, cc, bcc) for their invoices.
 - **"Invoice Acme like last time, no travel this month"**: a new draft copies the
   customer's last invoice, moves the period one month on, and you only say what
   differs. Drafts can also start from scratch or from any earlier invoice.
-- Every draft is shown as a summary computed by the plugin; the agent never does the
-  arithmetic. Amounts are kept in integer cents.
+- A new draft comes from the company that invoiced the customer before. When more
+  than one company has, or there are several and the customer is new, you are asked
+  which one. An open draft can be moved to another company of the same currency.
+- Every draft is shown as a summary computed by the plugin, with the sender on its
+  `From:` line; the agent never does the arithmetic. Amounts are kept in integer
+  cents.
 - A draft preview as a PDF marked DRAFT, sent in the chat.
 - Finalize on your explicit approval of the exact summary you saw: the invoice gets
   the next number, its PDF is stored permanently and published to Casa's handoff
@@ -29,7 +34,7 @@ used n8n for the PDF and the email.
   on `amd64` and `aarch64`.
 
 Not included: sending email, payment tracking, reminders, credit notes, multiple
-currencies, per-line VAT rates, more than one sender company.
+currencies, per-line VAT rates.
 
 ## Requirements
 
@@ -56,10 +61,12 @@ variables or secrets are needed.
 ## First-time setup
 
 Ask the finance specialist to set up invoicing. It asks, in one go, only for what is
-missing: company name and address, VAT and registration ids (with the labels to print,
-e.g. "BTW-id" and "KvK"), email, IBAN and bank, payment terms, default VAT rate, and
-**the last invoice number you already used** in the series, so numbering continues
-after it. Then tell it about your customers: name, address, ids, the email recipients,
+missing for your company: company name and address, VAT and registration ids (with
+the labels to print, e.g. "BTW-id" and "KvK"), email, IBAN and bank, payment terms,
+default VAT rate, and **the last invoice number you already used** in the series, so
+numbering continues after it. Each company gets a short id (such as `example`); add
+another company the same way, with its own id and its own last invoice number. Then
+tell it about your customers: name, address, ids, the email recipients,
 and any VAT override (a customer at 0% gets a note such as "VAT reverse-charged").
 
 Change anything later the same way ("Acme's invoices also go to their accountant in
@@ -84,9 +91,9 @@ main assistant: shows recipients, subject, attachment;
                 attachment_paths=[pdf_path], request_id)    [Gmail approval tap]
 ```
 
-The package is `{invoice_number, pdf_path, email {to, cc, bcc, from_address, subject,
-body}, request_id, total}`. `request_id` lets Gmail refuse a duplicate send of the
-same invoice. The handoff copy of the PDF expires after 7 days; asking for the invoice
+The package is `{company_id, invoice_number, pdf_path, email {to, cc, bcc,
+from_address, subject, body}, request_id, total}`. `request_id` lets Gmail refuse a
+duplicate send of the same invoice. The handoff copy of the PDF expires after 7 days; asking for the invoice
 again (`invoice_package`) republishes the stored PDF and returns the same package.
 
 Finalize, discarding a draft and removing a customer are protected: Casa shows you
@@ -96,31 +103,38 @@ Under **Casa v0.399.0 or later** that approval card says what the call acts on, 
 the plugin's own words, directly under its summary. The manifest names `describe_call` as
 `casa.describeTool`, and Casa asks it while it writes the card:
 
-- finalize and discard: `Customer: Acme B.V. (acme)`, `Period: December 2026`,
-  `Total: € 10.527,00`. For finalize the lines appear only when the call's
+- finalize and discard, three lines: `From: Example Holding B.V. (example)`,
+  `Customer: Acme B.V. (acme)`, `Total: December 2026, € 10.527,00` (the period, when
+  there is one, and the total). For finalize the lines appear only when the call's
   `approval_ref` is the draft's current one and its `customer` is the draft's, the
   two things the tool itself checks, so the total on the card is the total of what
-  would be issued. A draft that already has its number shows it, with the period,
-  on an `Invoice` line in place of the period line;
-- removing a customer: `Customer: Acme B.V. (acme)` and `Invoices: 12 issued, the
-  latest dated 2026-11-30` (or `none issued`).
+  would be issued. A draft that already has its number has an `Invoice` line in place
+  of the `Total` line: `INV-2026-0001 (number already assigned), December 2026,
+  € 10.527,00`;
+- removing a customer, two lines: `Customer: Acme B.V. (acme)` and `Invoices: 12
+  issued, the latest dated 2026-11-30` (or `none issued`), counting the invoices of
+  every company.
 
-A customer is always shown with its id, which no edit changes; the name is the one
-last saved. There are no lines, and the card then reads as it did before, when a
-discard names a draft that does not exist or is being finalized, when the customer to
-remove does not exist or still has an open draft, and for anything the plugin cannot
-show exactly as stored. The lines say what the record was when the card was written;
-the approval covers the call's arguments. `describe_call` only reads and is not meant
-for a conversation. An older Casa ignores the declaration.
+A company and a customer are always shown with their id, which no edit changes; the
+name is the one last saved (for a draft that already has its number, the name on
+that invoice). There are no lines, and the card then reads as it did before,
+when a discard names a draft that does not exist or is being finalized, when the
+customer to remove does not exist or still has an open draft, and for anything the
+plugin cannot show exactly as stored. The lines say what the record was when the
+card was written; the approval covers the call's arguments. `describe_call` only
+reads and is not meant for a conversation. An older Casa ignores the declaration.
 
 ## Numbering
 
-- Pattern with `{YYYY}` and `{seq:N}` tokens, default `INV-{YYYY}-{seq:4}`. One series
-  per year: the sequence restarts at 1 in a new year.
+- Each company has its own pattern with `{YYYY}` and `{seq:N}` tokens, default
+  `INV-{YYYY}-{seq:4}`. One series per company per year: the sequence restarts at 1
+  in a new year. Two companies can therefore have the same number; an invoice is then
+  named `<company>/<number>`, e.g. `example/INV-2026-0042`.
 - The number is assigned **at finalize**, never to a draft, so a discarded draft never
   leaves a gap.
-- The files are the truth: the next number is one past the highest issued number of
-  the year, and never below the floor set at setup (the last number you already used).
+- The files are the truth: the next number is one past the company's highest issued
+  number of the year, and never below the floor set at setup (the last number you
+  already used).
 - Finalize runs under a lock shared by every session and writes a recoverable claim
   first; if it is interrupted, the next finalize completes that invoice before
   assigning any new number. Finalizing the same draft twice returns the same invoice.
@@ -132,13 +146,29 @@ atomically and durably:
 
 | Path | Content |
 |---|---|
-| `company.json` | Sender profile and numbering |
+| `companies/<id>.json` | One file per sender company: profile and numbering |
 | `customers/<id>.json` | One file per customer |
 | `drafts/<draft_id>.json` | Open drafts |
-| `invoices/<number>.json` | Issued invoices, immutable, with a snapshot of the company and customer details as issued |
-| `invoices/<number>.pdf` | The issued PDF, kept permanently |
-| `finalizing/<number>.json` | Present only while a finalize is in flight |
+| `invoices/<company>/<number>.json` | Issued invoices, immutable, with a snapshot of the company and customer details as issued |
+| `invoices/<company>/<number>.pdf` | The issued PDF, kept permanently |
+| `finalizing/<company>/<number>.json` | Present only while a finalize is in flight |
 | `templates/email.md` | Optional override of the shipped email template |
+
+## Upgrading from 0.4.0
+
+The data layout changed, and 0.5.0 does not read the old one. Nothing is converted
+for you. If a finalize was interrupted (there is a file in `finalizing/`), complete it
+with 0.4.0 first. Then choose an id for your company (such as `example`) and, in the
+plugin's data directory:
+
+1. Move `company.json` to `companies/<id>.json` and add `"id": "<id>"` to it.
+2. Move the files in `invoices/` (JSON and PDF) to `invoices/<id>/`.
+3. Add to each moved invoice record `"company_id": "<id>"` and a `request_id`:
+   `"invoice-<number>"` for an invoice you already emailed, so that Gmail still
+   recognizes a second send, or `"invoice:<id>:<number>"` for one you have not sent.
+   Without a `request_id` the invoice cannot be packaged again. Leave the `content`
+   of a record as it is.
+4. Add `"company_id": "<id>"` to every open draft in `drafts/`.
 
 ## Development
 

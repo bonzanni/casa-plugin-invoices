@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 — 2026-12-24
+
+Casa floor: v0.376.1 (unchanged). The approval card lines need Casa v0.399.0. The
+data layout changed and is not backward compatible; see "Upgrading from 0.4.0" in
+the README.
+
+- The plugin holds several sender companies, which share one customer list. Each has
+  an id and its own invoice number series.
+- A new tool, `invoice_company_list`, lists them. `invoice_company_get`,
+  `invoice_company_set`, `invoice_list` and `invoice_new` take a `company`.
+- A new draft comes from the company that invoiced the customer before. When that is
+  not clear, `invoice_new` asks for the company.
+- The draft summary and the approval card name the sender. The card of a finalize or
+  a discard has three lines: sender, customer, and the period with the total.
+- An open draft can change its sender with `invoice_edit`, between companies of the
+  same currency.
+- When two companies have the same invoice number, it is named `<company>/<number>`.
+- The package carries `company_id`, and its `request_id` is now
+  `invoice:<company>:<number>`.
+- `numbering: null` is refused, so a company's numbering cannot be reset to the
+  defaults by clearing it.
+- Data is kept per company: `companies/<id>.json`, `invoices/<company>/` and
+  `finalizing/<company>/`.
+
 ## 0.4.0 — 2026-12-24
 
 Casa floor: v0.376.1 (unchanged). The new lines need Casa v0.399.0; an older Casa

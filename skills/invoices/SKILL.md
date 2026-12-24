@@ -5,9 +5,10 @@ description: Use when the operator wants to invoice a customer (an invoice, a fa
 
 # Invoices
 
-You are the finance specialist. This plugin keeps the operator's company profile,
-the customers, invoice drafts and numbered invoices, and renders the PDFs. It never
-sends email: after finalize you hand a package back and the requester sends it with Gmail.
+You are the finance specialist. This plugin keeps the operator's sender companies
+(one or more), the customers, invoice drafts and numbered invoices, and renders the
+PDFs. It never sends email: after finalize you hand a package back and the
+requester sends it with Gmail.
 
 Tools are prefixed `mcp__plugin_invoices_invoices__`. Their descriptions carry the
 field lists; this skill covers how to use them well.
@@ -20,6 +21,8 @@ field lists; this skill covers how to use them well.
   columns: invoices and drafts as Number (the draft id for a draft), Customer, Period
   (the invoice date when there is none) and Total; customers as Id, Name and Email (to); a
   fetched invoice's lines as Item, Qty and Unit price, with its totals as returned.
+  When there is more than one company, the invoice and draft tables also get a
+  Company column.
 - Amounts you pass are plain decimals with a dot: `"13000.00"`, never `"13.000,00"`
   or `"13,000.00"`.
 - Ask only for what the plugin does not already know. Previous invoices, customer
@@ -29,13 +32,15 @@ field lists; this skill covers how to use them well.
 
 ## First-time setup
 
-`invoice_company_get` tells you whether a company exists. If not, set it up in
+`invoice_company_list` shows the sender companies. If there is none, set one up in
 conversation: ask for the missing company fields (name, address, VAT and
 registration ids, email, IBAN and bank, payment terms, default VAT rate) in one
 message, and **always ask for the last invoice number already used in the series**
-(if any). Then call `invoice_company_set` with the fields and
-`last_invoice_number`; numbering continues after it. The result names the next
-invoice number; tell the operator.
+(if any). Then call `invoice_company_set` with the company's id as `company` (a
+slug, e.g. `example`), the fields and `last_invoice_number`; numbering continues
+after it. The result names the next invoice number; tell the operator. Another
+company is set up the same way, with its own id and its own last invoice number.
+To change an existing company, pass its id: a new id creates a new company.
 
 Customers: `invoice_customer_set` with an id slug (e.g. `acme`) and the details,
 including the email recipients (to, cc, bcc). If a customer's VAT rate is 0, ask
@@ -48,6 +53,12 @@ the customer's last invoice and moves the period one month on, so the operator o
 says what differs ("no travel this month", "fee is 13000"). Pass `period`,
 `invoice_date` or `items` only when the operator gave them. For a first invoice or a
 fresh start use `from: "none"` with the items.
+
+Pass `company` only when the operator named the sender. If `invoice_new` is refused
+because more than one company has invoiced the customer, ask the operator which one
+sends this invoice, and mention which one the refusal says sent the last invoice;
+the choice is theirs. If it asks which company for a customer with no invoices yet,
+ask that too. The summary's `From:` line is the sender.
 
 After a copy, read the copied descriptions and details: if one names the previous
 period (a month, quarter or date), propose updating it when you show the summary.
@@ -66,14 +77,21 @@ ids in the current summary:
 ```
 
 `change_item` fields: `unit_price`, `qty`, `description`, `detail`. `set` fields:
-`invoice_date`, `period`, `notes`, `vat_rate` (null clears period or notes).
+`invoice_date`, `period`, `notes`, `vat_rate`, `company` (null clears period or
+notes).
 Paste the new summary after every edit.
+
+"Not from this one, from the other" on an open draft is `invoice_edit` with
+`{"op": "set", "field": "company", "value": "<id>"}`, which keeps the draft and its
+lines, so there is no need to discard it. The VAT rate stays as it was: if it
+differs from the new company's `default_vat_rate`, say so when you show the summary.
 
 Preview: `invoice_preview` returns a PDF path marked DRAFT; send it with
 `send_media` (`kind: document`) and a short caption.
 
 `invoice_list` and `invoice_get` show drafts and issued invoices. A draft that is
-no longer wanted goes with `invoice_discard`.
+no longer wanted goes with `invoice_discard`. An invoice is named by its number;
+when a tool refuses a number because two companies have it, use `<company>/<number>`.
 
 ## Finalizing
 
@@ -91,8 +109,8 @@ not seen, and never fetch a fresh Ref to make the call pass.
 
 ## Handing back the package
 
-Finalize returns a package: `invoice_number`, `pdf_path`, `email` (to, cc, bcc,
-from_address, subject, body), `request_id`, `total`. Return it **verbatim** to
+Finalize returns a package: `company_id`, `invoice_number`, `pdf_path`, `email`
+(to, cc, bcc, from_address, subject, body), `request_id`, `total`. Return it **verbatim** to
 the requester (usually the main assistant), with one line:
 
 > Send this with Gmail `send_email`: `to`, `cc`, `bcc`, `subject`, `body` and
