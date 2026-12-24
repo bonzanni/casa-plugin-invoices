@@ -89,6 +89,25 @@ class TestCompany(unittest.TestCase):
         with self.assertRaisesRegex(model.ValidationError, "numbering"):
             model.merge_company(c, {"numbering": None}, "example")
 
+    def test_the_asked_id_replaces_a_stored_one(self):
+        c = model.merge_company(None, COMPANY, "example")
+        self.assertEqual(model.merge_company({**c, "id": "other"}, {}, "example")["id"], "example")
+
+    def test_a_company_without_an_id_is_invalid(self):
+        c = model.merge_company(None, COMPANY, "example")
+        del c["id"]
+        with self.assertRaisesRegex(model.ValidationError, "company id"):
+            model.validate_company(c)
+
+    def test_a_patch_may_repeat_or_omit_the_id(self):
+        for given in ("example", None):
+            c = model.merge_company(None, {**COMPANY, "id": given}, "example")
+            self.assertEqual(c["id"], "example")
+
+    def test_a_new_company_cannot_clear_numbering(self):
+        with self.assertRaisesRegex(model.ValidationError, "numbering"):
+            model.merge_company(None, {**COMPANY, "numbering": None}, "example")
+
 
 class TestCustomer(unittest.TestCase):
     def test_customer_email_lists(self):
