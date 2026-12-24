@@ -539,17 +539,20 @@ def _check_finalize_customer(draft_id: str, given) -> None:
     started = _started(draft_id)
     if started is not None:
         cid, name = started["content"]["customer_id"], started["content"]["customer"]["name"]
+        outcome = (f"It already has number {started['invoice_number']}; finalize it again "
+                   "with that customer.")
     else:
         draft = store.read_json(f"drafts/{draft_id}.json")
         if draft is None:
             return                      # finalize reports the missing draft
         cid = draft["customer_id"]
         name = (store.read_json(f"customers/{cid}.json") or {}).get("name") or cid
+        outcome = "Nothing was issued."
     norm = given.strip().casefold() if isinstance(given, str) else None
     if norm not in (cid.casefold(), name.strip().casefold()):
         raise ValidationError(
             f"customer: {given!r} is not the customer of draft {draft_id}; it is for "
-            f"{name} ({cid}). Nothing was issued.")
+            f"{name} ({cid}). {outcome}")
 
 
 @tool("invoice_finalize",

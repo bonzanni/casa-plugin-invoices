@@ -189,15 +189,17 @@ class TestFlow(ToolsTestBase):
         for wrong in ("Globex", "globex", "Acme Biotech", ""):
             text = self.fails("invoice_finalize", {"draft_id": draft, "customer": wrong,
                                                    "approval_ref": ref})
-            self.assertIn("Acme Biotech B.V.", text)
+            self.assertTrue(text.endswith("it is for Acme Biotech B.V. (acme). Nothing was issued."), text)
             self.assertEqual(store.listdir("invoices/example"), [])
             self.assertEqual(store.listdir("finalizing/example"), [])
         pkg = self.ok_json("invoice_finalize", {"draft_id": draft,
                                                 "customer": "  acme biotech b.v. ",
                                                 "approval_ref": ref})
         # A retry of the issued draft is checked against the issued invoice.
-        self.fails("invoice_finalize", {"draft_id": draft, "customer": "Globex",
-                                        "approval_ref": ref})
+        text = self.fails("invoice_finalize", {"draft_id": draft, "customer": "Globex",
+                                               "approval_ref": ref})
+        self.assertTrue(text.endswith("it is for Acme Biotech B.V. (acme). It already has number "
+                                      "INV-2026-0001; finalize it again with that customer."), text)
         again = self.ok_json("invoice_finalize", {"draft_id": draft, "customer": "ACME",
                                                   "approval_ref": ref})
         self.assertEqual(again["invoice_number"], pkg["invoice_number"])
@@ -221,18 +223,26 @@ class TestFlow(ToolsTestBase):
 
     def test_a_retry_after_a_rename_refuses_a_customer_that_was_not_approved(self):
         self.setup_company()
-        for step in ("finalizing", "invoice"):
+        for n, step in enumerate(("finalizing", "invoice"), start=1):
             with self.subTest(step):
                 self.setup_customer()
                 draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
                 self.interrupt(step, draft, ref)
                 self.setup_customer(name="Renamed B.V.")
                 for wrong in ("Renamed B.V.", "Globex", ""):
-                    self.assertIn("it is for Acme Biotech B.V. (acme)", self.fails(
-                        "invoice_finalize",
-                        {"draft_id": draft, "customer": wrong, "approval_ref": ref}))
+                    text = self.fails("invoice_finalize", {
+                        "draft_id": draft, "customer": wrong, "approval_ref": ref})
+                    self.assertTrue(text.endswith(
+                        f"it is for Acme Biotech B.V. (acme). It already has number "
+                        f"INV-2026-000{n}; finalize it again with that customer."), text)
                 self.ok("invoice_finalize",
                         {"draft_id": draft, "customer": "ACME", "approval_ref": ref})
+
+    def test_finalize_of_an_unknown_draft_says_so(self):
+        self.setup_company()
+        self.assertEqual(self.fails("invoice_finalize", {
+            "draft_id": "ZZZZ", "customer": "acme", "approval_ref": "0" * 32}),
+            "error: no draft ZZZZ")
 
     def test_finalize_is_idempotent(self):
         self.setup_company()
@@ -890,6 +900,12 @@ class TestDrafts(ToolsTestBase):
                 self.assertIn("From: Example Holding B.V. (example)", shown)
                 self.assertEqual(shown, summary)
                 self.assertEqual(self.finalize(*self.draft_and_ref(shown))["total"], "10596.99")
+
+    def test_a_record_without_content_is_not_a_started_finalize(self):
+        summary = self.ok("invoice_new", {"customer": "acme", "items": ITEMS})
+        draft, _ = self.draft_and_ref(summary)
+        store.write_json("invoices/example/INV-2026-0011.json", {**LEGACY, "source_draft": draft})
+        self.assertEqual(self.ok("invoice_get", {"id": draft}), summary)
 
     def test_a_draft_not_started_follows_the_profile_while_another_is_interrupted(self):
         started, started_ref = self.new(items=ITEMS, invoice_date="2026-11-30")
