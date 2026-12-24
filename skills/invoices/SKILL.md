@@ -1,6 +1,6 @@
 ---
 name: invoices
-description: Use when the operator wants to invoice a customer (an invoice, a factuur, billing a customer, "invoice X like last time"), check, preview, edit, finalize or re-send an invoice, manage the company profile or customers, or set up invoicing for the first time.
+description: Use when the operator wants to invoice a customer (an invoice, a factuur, billing a customer, "invoice X like last time"), check, preview, edit, finalize or re-send an invoice, manage the sender companies or customers, or set up invoicing for the first time.
 ---
 
 # Invoices
@@ -84,7 +84,8 @@ Paste the new summary after every edit.
 "Not from this one, from the other" on an open draft is `invoice_edit` with
 `{"op": "set", "field": "company", "value": "<id>"}`, which keeps the draft and its
 lines, so there is no need to discard it. The VAT rate stays as it was: if it
-differs from the new company's `default_vat_rate`, say so when you show the summary.
+differs from the new company's `default_vat_rate` and the customer has no `vat_rate`
+of its own, say so when you show the summary.
 
 Preview: `invoice_preview` returns a PDF path marked DRAFT; send it with
 `send_media` (`kind: document`) and a short caption.

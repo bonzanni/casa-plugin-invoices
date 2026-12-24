@@ -93,8 +93,9 @@ main assistant: shows recipients, subject, attachment;
 
 The package is `{company_id, invoice_number, pdf_path, email {to, cc, bcc,
 from_address, subject, body}, request_id, total}`. `request_id` lets Gmail refuse a
-duplicate send of the same invoice. The handoff copy of the PDF expires after 7 days; asking for the invoice
-again (`invoice_package`) republishes the stored PDF and returns the same package.
+duplicate send of the same invoice. The handoff copy of the PDF expires after 7 days;
+asking for the invoice again (`invoice_package`) republishes the stored PDF and returns
+the same package.
 
 Finalize, discarding a draft and removing a customer are protected: Casa shows you
 an approval button before they run.
@@ -158,8 +159,9 @@ atomically and durably:
 
 The data layout changed, and 0.5.0 does not read the old one. Nothing is converted
 for you. If a finalize was interrupted (there is a file in `finalizing/`), complete it
-with 0.4.0 first. Then choose an id for your company (such as `example`) and, in the
-plugin's data directory:
+with 0.4.0 first. Make a copy of the data directory before you start, and do not use
+the plugin until all four steps are done. Then choose an id for your company (such as
+`example`) and, in the plugin's data directory:
 
 1. Move `company.json` to `companies/<id>.json` and add `"id": "<id>"` to it.
 2. Move the files in `invoices/` (JSON and PDF) to `invoices/<id>/`.
@@ -169,6 +171,9 @@ plugin's data directory:
    Without a `request_id` the invoice cannot be packaged again. Leave the `content`
    of a record as it is.
 4. Add `"company_id": "<id>"` to every open draft in `drafts/`.
+
+After the upgrade, an open draft's summary must be shown and approved again, because
+its Ref changes.
 
 ## Development
 
