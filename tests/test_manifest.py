@@ -57,7 +57,8 @@ class TestManifest(unittest.TestCase):
         writers = {n for n, t in invoices_server.TOOLS.items() if t["writes"]}
         self.assertEqual(writers, {
             "invoice_company_set", "invoice_customer_set", "invoice_customer_remove",
-            "invoice_new", "invoice_edit", "invoice_discard", "invoice_finalize"})
+            "invoice_new", "invoice_edit", "invoice_discard", "invoice_finalize",
+            "invoice_get", "invoice_package"})
 
     def test_mcp_json_points_at_server(self):
         mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
