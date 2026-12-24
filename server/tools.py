@@ -522,7 +522,7 @@ def _write_outbox(name: str, data: bytes) -> str:
 @tool("invoice_preview",
       "Render the draft as a PDF marked DRAFT into Casa's media outbox and return its "
       "path, for send_media in the chat.",
-      {"draft_id": {"type": "string"}}, ("draft_id",))
+      {"draft_id": {"type": "string"}}, ("draft_id",), writes=True)
 def invoice_preview(args):
     draft = _draft(args["draft_id"])
     started = _started(args["draft_id"])

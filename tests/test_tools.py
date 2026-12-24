@@ -972,7 +972,8 @@ class TestDrafts(ToolsTestBase):
                 self.finalize(draft, ref)       # or the next round would stop in this claim
 
     def test_preview_shows_what_was_approved_when_the_finalize_completes_meanwhile(self):
-        # The preview takes no lock: another call may complete the claim between its reads.
+        # A reader without the lock (the approval card uses the same lookup): another
+        # call may complete the claim between its reads.
         draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
         approved = self.preview_texts(draft)
         self.interrupt("finalizing", draft, ref)
