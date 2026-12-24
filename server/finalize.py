@@ -4,9 +4,10 @@ The caller holds `store.write_lock()` for `finalize` (the dispatcher does, for
 every writing tool); nothing here takes it, since it is not reentrant.
 
 A finalize writes, in order and each durable before the next:
-`finalizing/<n>.json` (the claim: number, source draft, frozen content, the
-rendered email), `invoices/<n>.pdf`, `invoices/<n>.json`, then deletes the
-draft and the claim. Every finalize first completes any claim it finds, so a
+`finalizing/<company>/<n>.json` (the claim: company, number, request id, source
+draft, frozen content, rendered email), `invoices/<company>/<n>.pdf`,
+`invoices/<company>/<n>.json`, then deletes the draft and the claim.
+Every finalize first completes all companies' open claims, so a
 crash at any point ends with the same number and the same frozen content, and
 no new number is assigned while a claim is open.
 """
@@ -21,6 +22,7 @@ import casa_handoff
 import email_template
 import invoice
 import invoice_pdf
+import ledger
 import model
 import money
 import numbering
@@ -47,23 +49,6 @@ def _step(name: str) -> None:
         _STEP_HOOK(name)
 
 
-def _records(sub: str) -> list[dict]:
-    """Every `<sub>/*.json` record (temp files start with a dot and are skipped)."""
-    out = []
-    for name in store.listdir(sub):
-        if name.endswith(".json") and not name.startswith("."):
-            rec = store.read_json(f"{sub}/{name}")
-            if not isinstance(rec, dict):
-                raise store.StoreError(f"{sub}/{name}: not an invoice record")
-            out.append(rec)
-    return out
-
-
-def _numbers(sub: str) -> list[str]:
-    return [n[:-5] for n in store.listdir(sub)
-            if n.endswith(".json") and not n.startswith(".")]
-
-
 def _check_number(number) -> str:
     if (not isinstance(number, str) or not number or "/" in number
             or number.startswith(".")):
@@ -84,33 +69,36 @@ def _read_pdf(rel: str) -> bytes | None:
 def complete(record: dict) -> None:
     """Carry a claim through to an issued invoice. Idempotent: every step
     already done is kept; the PDF is (re-)rendered from the frozen content."""
+    company_id = record["company_id"]
     n = record["invoice_number"]
-    existing = store.read_json(f"invoices/{n}.json")
+    invoice_path = ledger.invoice_rel(company_id, n)
+    claim_path = ledger.claim_rel(company_id, n)
+    existing = store.read_json(invoice_path)
     if existing is None:
         # Always render from the frozen content (deterministic), never trust
         # bytes already on disk: the PDF must be exactly the approved content.
         data = invoice_pdf.render_invoice(record["content"], n, draft=False)
-        store.write_bytes(f"invoices/{n}.pdf", data)
+        store.write_bytes(ledger.invoice_rel(company_id, n, "pdf"), data)
         _step("pdf")
-        store.write_json(f"invoices/{n}.json",
+        store.write_json(invoice_path,
                          {**record, "pdf_sha256": hashlib.sha256(data).hexdigest()})
         _step("invoice")
     elif (existing.get("source_draft") != record["source_draft"]
           or existing.get("content") != record["content"]):
         # Never drop an approved claim silently over another invoice.
         raise store.StoreError(
-            f"invoices/{n}.json is a different invoice than the open claim "
-            f"finalizing/{n}.json for draft {record['source_draft']}; resolve by hand")
+            f"{invoice_path} is a different invoice than the open claim "
+            f"{claim_path} for draft {record['source_draft']}; resolve by hand")
     store.delete(f"drafts/{record['source_draft']}.json")
     _step("draft_deleted")
-    store.delete(f"finalizing/{n}.json")
+    store.delete(claim_path)
     _step("done")
 
 
 def resume_pending() -> list[str]:
     """Complete every open claim; returns the numbers completed."""
     done = []
-    for rec in _records("finalizing"):
+    for rec in ledger.claims():
         complete(rec)
         done.append(rec["invoice_number"])
     return done
@@ -118,13 +106,13 @@ def resume_pending() -> list[str]:
 
 def is_draft_locked(draft_id: str) -> bool:
     """True while a claim names this draft (edit and discard refuse)."""
-    return any(r.get("source_draft") == draft_id for r in _records("finalizing"))
+    return any(r.get("source_draft") == draft_id for r in ledger.claims())
 
 
 def used_draft_ids() -> set[str]:
     """Draft ids named by an issued invoice or an open claim. A new draft must
     not reuse one: finalize treats the id as already finalized."""
-    return {r["source_draft"] for r in _records("invoices") + _records("finalizing")
+    return {r["source_draft"] for r in ledger.invoices() + ledger.claims()
             if r.get("source_draft")}
 
 
@@ -152,7 +140,7 @@ def finalize(draft_id: str, approval_ref: str, plugin_root: str) -> dict:
     invoice's package and never takes a second number."""
     resume_pending()
 
-    for rec in _records("invoices") + _records("finalizing"):
+    for rec in ledger.invoices() + ledger.claims():
         if rec.get("source_draft") == draft_id:
             if invoice.compute_ref(rec.get("content")) != approval_ref:
                 # The id was drawn again for a new draft: never hand back the
@@ -160,14 +148,13 @@ def finalize(draft_id: str, approval_ref: str, plugin_root: str) -> dict:
                 raise RefMismatch(
                     f"draft {draft_id} was already issued as {rec['invoice_number']} "
                     "with different content; create a new draft")
-            return package(rec["invoice_number"])
+            return package(rec["company_id"], rec["invoice_number"])
 
     draft = store.read_json(f"drafts/{draft_id}.json")
     if draft is None:
         raise ValidationError(f"no draft {draft_id}")
-    company = store.read_json("company.json")
-    if company is None:
-        raise ValidationError("Set up the company first (invoice_company_set)")
+    company_id = draft["company_id"]
+    company = ledger.company(company_id)
     customer = store.read_json(f"customers/{draft['customer_id']}.json")
     if customer is None:
         raise ValidationError(f"customer {draft['customer_id']} no longer exists")
@@ -183,41 +170,46 @@ def finalize(draft_id: str, approval_ref: str, plugin_root: str) -> dict:
     year = model.parse_date(content["invoice_date"], "invoice_date").year
     number, _seq = numbering.next_number(
         company["numbering"]["pattern"], year,
-        _numbers("invoices") + _numbers("finalizing"), company["numbering"])
+        ledger.numbers(company_id), company["numbering"])
 
     record = {
+        "company_id": company_id,
         "invoice_number": number,
+        "request_id": f"invoice:{company_id}:{number}",
         "source_draft": draft_id,
         "content": content,
         "email": _email(content, number),
         "finalized_at": datetime.datetime.now(datetime.timezone.utc)
                                          .isoformat(timespec="seconds"),
     }
-    store.write_json(f"finalizing/{number}.json", record)
+    store.write_json(ledger.claim_rel(company_id, number), record)
     _step("finalizing")
     complete(record)
-    return package(number)
+    return package(company_id, number)
 
 
 # ---------------------------------------------------------------- package
 
-def package(number: str) -> dict:
+def package(company_id: str, number: str) -> dict:
     """Publish a fresh handoff copy of the stored PDF and return the package.
 
     The email is the one rendered at finalize, so later template or customer
     changes never alter a re-issued package."""
+    if not model.is_company_id(company_id):
+        raise ValidationError(f"not a company id: {company_id!r}")
     n = _check_number(number)
-    rec = store.read_json(f"invoices/{n}.json")
+    rec = store.read_json(ledger.invoice_rel(company_id, n))
     if rec is None:
-        raise ValidationError(f"no invoice {n}")
+        raise ValidationError(f"no invoice {company_id}/{n}")
     if rec.get("legacy"):
         raise ValidationError(
             f"{n} was issued by lesina-invoice; the original PDF is in Gmail's "
             "Sent folder")
-    data = _read_pdf(f"invoices/{n}.pdf")
+    pdf_path = ledger.invoice_rel(company_id, n, "pdf")
+    data = _read_pdf(pdf_path)
     if data is None or hashlib.sha256(data).hexdigest() != rec.get("pdf_sha256"):
         raise store.StoreError(
-            f"invoices/{n}.pdf is missing or does not match the issued invoice")
+            f"{pdf_path} is missing or does not match the issued invoice")
     try:
         pub = casa_handoff.publish(PRODUCER, f"{n}.pdf", data=data)
     except casa_handoff.HandoffError as exc:
@@ -226,10 +218,11 @@ def package(number: str) -> dict:
             f"again (the handoff failed: {exc})") from exc
     content = rec["content"]
     return {
+        "company_id": company_id,
         "invoice_number": n,
         "pdf_path": pub["path"],
         "email": copy.deepcopy(rec["email"]),
-        "request_id": f"invoice-{n}",
+        "request_id": rec["request_id"],
         "total": money.format_minor(content["totals"]["total"],
                                     content["company"]["currency"]),
     }
