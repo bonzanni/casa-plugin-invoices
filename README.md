@@ -33,8 +33,8 @@ used n8n for the PDF and the email.
 - Python 3.11, standard library only: no third-party packages, nothing vendored, runs
   on `amd64` and `aarch64`.
 
-Not included: sending email, payment tracking, reminders, credit notes, multiple
-currencies, per-line VAT rates.
+Not included: sending email, payment tracking, reminders, credit notes, several
+currencies on one invoice (each company has its own currency), per-line VAT rates.
 
 ## Requirements
 

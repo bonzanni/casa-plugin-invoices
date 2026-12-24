@@ -36,11 +36,13 @@ field lists; this skill covers how to use them well.
 conversation: ask for the missing company fields (name, address, VAT and
 registration ids, email, IBAN and bank, payment terms, default VAT rate) in one
 message, and **always ask for the last invoice number already used in the series**
-(if any). Then call `invoice_company_set` with the company's id as `company` (a
-slug, e.g. `example`), the fields and `last_invoice_number`; numbering continues
-after it. The result names the next invoice number; tell the operator. Another
-company is set up the same way, with its own id and its own last invoice number.
-To change an existing company, pass its id: a new id creates a new company.
+(if any). Propose an id for the company (a slug, e.g. `example`) and tell the operator
+it cannot be changed later: it is on every summary, in the folder names and in every
+request id. Then call `invoice_company_set` with that id as `company`, the fields and
+`last_invoice_number`; numbering continues after it. The result names the next
+invoice number; tell the operator. Another company is set up the same way, with its
+own id and its own last invoice number. To change an existing company, pass its id:
+a new id creates a new company.
 
 Customers: `invoice_customer_set` with an id slug (e.g. `acme`) and the details,
 including the email recipients (to, cc, bcc). If a customer's VAT rate is 0, ask
@@ -83,9 +85,10 @@ Paste the new summary after every edit.
 
 "Not from this one, from the other" on an open draft is `invoice_edit` with
 `{"op": "set", "field": "company", "value": "<id>"}`, which keeps the draft and its
-lines, so there is no need to discard it. The VAT rate stays as it was: if it
-differs from the new company's `default_vat_rate` and the customer has no `vat_rate`
-of its own, say so when you show the summary.
+lines, so there is no need to discard it. The VAT rate stays as it was. A new draft
+for this customer from the new company would get the customer's own `vat_rate` if it
+has one, otherwise the new company's `default_vat_rate`; if the draft's rate is not
+that one, say so when you show the summary.
 
 Preview: `invoice_preview` returns a PDF path marked DRAFT; send it with
 `send_media` (`kind: document`) and a short caption.
@@ -93,6 +96,8 @@ Preview: `invoice_preview` returns a PDF path marked DRAFT; send it with
 `invoice_list` and `invoice_get` show drafts and issued invoices. A draft that is
 no longer wanted goes with `invoice_discard`. An invoice is named by its number;
 when a tool refuses a number because two companies have it, use `<company>/<number>`.
+The lists give each invoice's company; ask the operator when it is not clear which
+company's invoice they mean.
 
 ## Finalizing
 
@@ -117,9 +122,11 @@ the requester (usually the main assistant), with one line:
 > Send this with Gmail `send_email`: `to`, `cc`, `bcc`, `subject`, `body` and
 > `from_address` from `email`, `attachment_paths: [pdf_path]`, and `request_id`.
 > Show the operator the recipients, subject and attachment first. If Gmail refuses
-> `from_address` as not a send-as alias, send again without it. If `send_email`
-> has no `cc` or `bcc` parameter while the package has cc or bcc, don't send: tell
-> the operator the Gmail plugin needs version 0.14.0. Never drop recipients.
+> `from_address` as not a send-as alias, send again without it and tell the operator
+> which address it went from, so they can set up the alias for that company's address.
+> If `send_email` has no `cc` or `bcc` parameter while the package has cc or bcc,
+> don't send: tell the operator the Gmail plugin needs version 0.14.0. Never drop
+> recipients.
 
 Don't send email yourself, even if a Gmail tool is available to you.
 
