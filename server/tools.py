@@ -106,6 +106,12 @@ def _field(rec: dict, key: str):
     return content.get(key) if isinstance(content, dict) else None
 
 
+def _issue_order(rec: dict) -> tuple:
+    """Sorts issued invoices, the last one last. Two companies' numbers say nothing
+    about which came later; the moment of finalize does."""
+    return _field(rec, "invoice_date") or "", rec.get("finalized_at") or "", rec["invoice_number"]
+
+
 def _content(draft: dict, company: dict, customer: dict) -> dict:
     return invoice.frozen_content(draft, company, customer,
                                   email_template.load(customer, PLUGIN_ROOT))
@@ -296,15 +302,10 @@ def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]
 
     mine = [r for r in ledger.invoices() if _field(r, "customer_id") == cid]
 
-    def latest(records):
-        # Two companies' numbers say nothing about which came last; the moment of finalize does.
-        return max(records, key=lambda r: (_field(r, "invoice_date") or "",
-                                           r.get("finalized_at") or "", r["invoice_number"]))
-
     if company_id is None:
         senders = sorted({r["company_id"] for r in mine})
         if len(senders) > 1:
-            last = latest(mine)
+            last = max(mine, key=_issue_order)
             sender = last["company_id"]
             raise ValidationError(
                 f"company: {cid} was invoiced by {', '.join(senders)}; the last invoice "
@@ -324,7 +325,7 @@ def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]
                 f'customer {cid} has no previous invoice; give items (from: "none")')
         return company, None
     own = [r for r in mine if r["company_id"] == company_id]
-    return company, latest(own or mine)
+    return company, max(own or mine, key=_issue_order)
 
 
 @tool("invoice_new",
@@ -448,9 +449,6 @@ def invoice_list(args):
                 and (company_id is None or rec["company_id"] == company_id)
                 and (year is None or date[:4] == str(year)))
 
-    def newest(rows, key):
-        return sorted(rows, key=lambda r: (r.get("invoice_date") or "", r[key]), reverse=True)
-
     drafts = []
     for d in filter(keep, _records("drafts")):
         company = _draft_company(d)
@@ -459,7 +457,7 @@ def invoice_list(args):
                        "customer_id": d["customer_id"], "invoice_date": d["invoice_date"],
                        "period": d.get("period"), "total": _money(t["total"], company)})
     invoices = []
-    for r in filter(keep, ledger.invoices()):
+    for r in sorted(filter(keep, ledger.invoices()), key=_issue_order, reverse=True):
         row = {"company_id": r["company_id"], "invoice_number": r["invoice_number"],
                "customer_id": _field(r, "customer_id"),
                "invoice_date": _field(r, "invoice_date"), "period": _field(r, "period")}
@@ -470,7 +468,8 @@ def invoice_list(args):
             row["total"] = model.format_money(r["content"]["totals"]["total"],
                                               co["currency"], co["locale"])
         invoices.append(row)
-    return {"drafts": newest(drafts, "draft_id"), "invoices": newest(invoices, "invoice_number")}
+    drafts.sort(key=lambda d: (d["invoice_date"] or "", d["draft_id"]), reverse=True)
+    return {"drafts": drafts, "invoices": invoices}
 
 
 def _write_outbox(name: str, data: bytes) -> str:

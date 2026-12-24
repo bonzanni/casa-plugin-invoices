@@ -838,6 +838,19 @@ class TestSenders(ToolsTestBase):
                 self.assertIn("Licence", summary)
                 self.assertNotIn("Management fee", summary)
 
+    def test_the_list_puts_the_invoice_finalized_last_first(self):
+        number = "INV-2026-0001"
+        for first, last in (("second", "example"), ("example", "second")):
+            with self.subTest(last=last):
+                self.setUp()
+                self.same_day(first, last)
+                self.issue(first, invoice_date="2026-10-30")      # an earlier date, finalized later
+                self.issue(first, invoice_date="2026-11-30")
+                rows = self.ok_json("invoice_list")["invoices"]
+                self.assertEqual([(r["company_id"], r["invoice_number"]) for r in rows],
+                                 [(first, "INV-2026-0003"), (last, number), (first, number),
+                                  (first, "INV-2026-0002")])
+
     def test_the_invoice_date_goes_before_the_moment_of_finalize(self):
         self.same_day("example", "second")
         path = "invoices/example/INV-2026-0001.json"
