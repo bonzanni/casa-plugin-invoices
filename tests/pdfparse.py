@@ -10,25 +10,25 @@ from __future__ import annotations
 import re
 import zlib
 
-_OBJ = re.compile(rb"(\d+) 0 obj\s*(.*?)\s*endobj", re.S)
-_STREAM = re.compile(rb"(.*?)stream\r?\n(.*?)\r?\nendstream", re.S)
+_OBJ = re.compile(rb"(\d+) 0 obj\s*(.*?)\s*(endobj|stream\r?\n)", re.S)
+_LENGTH = re.compile(rb"/Length\s+(\d+)")
 _TOKEN = re.compile(rb"\((?:\\.|[^\\)])*\)|[^\s()]+", re.S)
 _ESC = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
         b"(": b"(", b")": b")", b"\\": b"\\"}
 
 
 def objects(data: bytes) -> dict[int, tuple[bytes, bytes | None]]:
-    """{object number: (dictionary bytes, inflated stream or None)}."""
-    out = {}
-    for m in _OBJ.finditer(data):
-        body = m.group(2)
-        s = _STREAM.match(body)
-        if s is None:
-            out[int(m.group(1))] = (body, None)
-            continue
-        head, raw = s.group(1), s.group(2)
-        if b"/FlateDecode" in head:
-            raw = zlib.decompress(raw)
+    """{object number: (dictionary bytes, inflated stream or None)}.
+
+    A stream is as long as its /Length says: its last byte may be a line ending too."""
+    out, pos = {}, 0
+    while m := _OBJ.search(data, pos):
+        head, raw, pos = m.group(2), None, m.end()
+        if m.group(3) != b"endobj":
+            end = pos + int(_LENGTH.search(head).group(1))
+            raw, pos = data[pos:end], end
+            if b"/FlateDecode" in head:
+                raw = zlib.decompress(raw)
         out[int(m.group(1))] = (head, raw)
     return out
 

@@ -58,6 +58,16 @@ def _strings(data):
     return [t["text"] for t in pdfparse.texts(data)]
 
 
+class TestParser(unittest.TestCase):
+    def test_a_stream_is_read_by_its_declared_length(self):
+        for raw in (b"abc\r", b"abc\n", b"a endstream endobj b"):
+            data = (b"1 0 obj\n<< /Length %d >>\nstream\n" % len(raw) + raw
+                    + b"\nendstream\nendobj\n2 0 obj\n<< /Next true >>\nendobj\n")
+            objs = pdfparse.objects(data)
+            self.assertEqual(objs[1][1], raw)
+            self.assertEqual(objs[2], (b"<< /Next true >>", None))
+
+
 class TestWriter(unittest.TestCase):
     def test_minimal_document_is_valid_pdf(self):
         doc = pdf.Document()
