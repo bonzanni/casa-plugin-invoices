@@ -294,6 +294,18 @@ def _draft_company(draft: dict) -> dict:
     return _company(draft["company_id"])
 
 
+def _started(draft_id: str) -> dict | None:
+    """The open claim or issued invoice of a draft whose finalize has started: its
+    frozen content is what was approved, whatever the draft or the profiles say now.
+    Claims first: `finalize.complete` writes the invoice before it deletes the claim,
+    so a reader without the lock finds one of the two."""
+    for records in (ledger.claims, ledger.invoices):
+        for rec in records():
+            if rec.get("source_draft") == draft_id and isinstance(rec.get("content"), dict):
+                return rec
+    return None
+
+
 def _issued(ref) -> dict:
     return ledger.read("invoices", *ledger.resolve(ref))
 
@@ -424,6 +436,10 @@ def invoice_get(args):
     if isinstance(key, str) and "/" not in key and "\x00" not in key:
         draft = store.read_json(f"drafts/{_key(key, 'id')}.json")
         if draft is not None:
+            started = _started(key)
+            if started is not None:
+                content = started["content"]
+                return invoice.render_summary(draft, content, invoice.compute_ref(content))
             return _summary(draft, _draft_company(draft), _customer(draft["customer_id"]))
     try:
         return _invoice_view(_issued(key))
@@ -508,7 +524,9 @@ def _write_outbox(name: str, data: bytes) -> str:
       {"draft_id": {"type": "string"}}, ("draft_id",))
 def invoice_preview(args):
     draft = _draft(args["draft_id"])
-    content = _content(draft, _draft_company(draft), _customer(draft["customer_id"]))
+    started = _started(args["draft_id"])
+    content = (started["content"] if started is not None else
+               _content(draft, _draft_company(draft), _customer(draft["customer_id"])))
     data = invoice_pdf.render_invoice(content, None, draft=True)
     name = f"invoice-draft-{draft['draft_id']}-{secrets.token_hex(3)}.pdf"
     return f"Path: {_write_outbox(name, data)}"
@@ -516,17 +534,16 @@ def invoice_preview(args):
 
 def _check_finalize_customer(draft_id: str, given) -> None:
     """The `customer` shown on the approval card must be the draft's (id or
-    name, trimmed, any case); for an issued draft, the issued invoice's."""
-    draft = store.read_json(f"drafts/{draft_id}.json")
-    if draft is not None:
+    name, trimmed, any case); once its finalize has started, the approved one."""
+    started = _started(draft_id)
+    if started is not None:
+        cid, name = started["content"]["customer_id"], started["content"]["customer"]["name"]
+    else:
+        draft = store.read_json(f"drafts/{draft_id}.json")
+        if draft is None:
+            return                      # finalize reports the missing draft
         cid = draft["customer_id"]
         name = (store.read_json(f"customers/{cid}.json") or {}).get("name") or cid
-    else:
-        found = [r["content"] for r in ledger.invoices() + ledger.claims()
-                 if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
-        if not found:
-            return                      # finalize reports the missing draft
-        cid, name = found[0]["customer_id"], found[0]["customer"]["name"]
     norm = given.strip().casefold() if isinstance(given, str) else None
     if norm not in (cid.casefold(), name.strip().casefold()):
         raise ValidationError(
@@ -675,11 +692,10 @@ def _invoice_lines(sender: str, customer: str, period, total: str, number=None) 
 
 def _describe_finalize(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    issued = [r for r in ledger.invoices() + ledger.claims()
-              if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
-    if issued:                          # finalize hands that invoice back
-        content, number = issued[0]["content"], issued[0]["invoice_number"]
-        company_id = issued[0]["company_id"]
+    started = _started(draft_id)
+    if started is not None:             # finalize hands that invoice back
+        content, number = started["content"], started["invoice_number"]
+        company_id = started["company_id"]
     else:
         draft, number = _draft(draft_id), None
         company_id = draft["company_id"]

@@ -14,8 +14,11 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SERVER = ROOT / "server"
 sys.path.insert(0, str(SERVER))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import finalize  # noqa: E402
 import invoices_server  # noqa: E402
+import ledger  # noqa: E402
+import pdfparse  # noqa: E402
 import store  # noqa: E402
 import tools  # noqa: E402,F401
 
@@ -113,6 +116,17 @@ class ToolsTestBase(unittest.TestCase):
         return self.ok_json("invoice_finalize",
                             {"draft_id": draft, "customer": "Acme Biotech B.V.", "approval_ref": ref})
 
+    def interrupt(self, step, draft, ref):
+        """A finalize of the draft that stops right after `step`."""
+        def stop(at):
+            if at == step:
+                raise RuntimeError("interrupted")
+        with mock.patch.object(finalize, "_STEP_HOOK", stop):
+            self.assertEqual(self.fails("invoice_finalize", {
+                "draft_id": draft, "customer": "acme", "approval_ref": ref}),
+                "error: RuntimeError: interrupted")
+        self.assertTrue(store.exists(f"drafts/{draft}.json"))
+
 
 class TestFlow(ToolsTestBase):
     def test_setup_then_like_last_time_flow(self):
@@ -187,6 +201,38 @@ class TestFlow(ToolsTestBase):
         again = self.ok_json("invoice_finalize", {"draft_id": draft, "customer": "ACME",
                                                   "approval_ref": ref})
         self.assertEqual(again["invoice_number"], pkg["invoice_number"])
+
+    def test_a_retry_after_a_rename_returns_the_invoice_already_numbered(self):
+        self.setup_company()
+        for n, step in enumerate(("finalizing", "invoice"), start=1):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                pkg = self.finalize(draft, ref)             # under the name approved
+                self.assertEqual(pkg["invoice_number"], f"INV-2026-000{n}")
+                self.assertEqual(pkg["total"], "10596.99")
+                self.assertEqual([name for name in store.listdir("invoices/example")
+                                  if name.endswith(".json")],
+                                 [f"INV-2026-000{i}.json" for i in range(1, n + 1)])
+                self.assertEqual(store.listdir("finalizing/example"), [])
+                self.assertFalse(store.exists(f"drafts/{draft}.json"))
+
+    def test_a_retry_after_a_rename_refuses_a_customer_that_was_not_approved(self):
+        self.setup_company()
+        for step in ("finalizing", "invoice"):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                for wrong in ("Renamed B.V.", "Globex", ""):
+                    self.assertIn("it is for Acme Biotech B.V. (acme)", self.fails(
+                        "invoice_finalize",
+                        {"draft_id": draft, "customer": wrong, "approval_ref": ref}))
+                self.ok("invoice_finalize",
+                        {"draft_id": draft, "customer": "ACME", "approval_ref": ref})
 
     def test_finalize_is_idempotent(self):
         self.setup_company()
@@ -786,6 +832,43 @@ class TestDrafts(ToolsTestBase):
             {"op": "remove_item", "id": "nope"}]})
         self.assertIn("nope", bad)
 
+    def test_get_shows_what_was_approved_once_a_finalize_has_started(self):
+        for step in ("finalizing", "invoice"):
+            with self.subTest(step):
+                self.setup_company()
+                summary = self.ok("invoice_new", {"customer": "acme", "items": ITEMS,
+                                                  "invoice_date": "2026-11-30"})
+                draft, ref = self.draft_and_ref(summary)
+                self.interrupt(step, draft, ref)
+                self.ok("invoice_company_set", {"company": "example",
+                                                "fields": {"name": "Renamed B.V."}})
+                shown = self.ok("invoice_get", {"id": draft})
+                self.assertIn("From: Example Holding B.V. (example)", shown)
+                self.assertEqual(shown, summary)
+                self.assertEqual(self.finalize(*self.draft_and_ref(shown))["total"], "10596.99")
+
+    def test_a_draft_not_started_follows_the_profile_while_another_is_interrupted(self):
+        started, started_ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        draft, old_ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        self.interrupt("invoice", started, started_ref)
+        self.ok("invoice_company_set", {"company": "example", "fields": {"name": "Renamed B.V."}})
+        self.setup_customer(name="New Name B.V.")
+        shown = self.ok("invoice_get", {"id": draft})
+        self.assertIn("From: Renamed B.V. (example)", shown)
+        self.assertIn("New Name B.V.", shown)
+        texts = self.preview_texts(draft)
+        self.assertIn("New Name B.V.", texts)
+        self.assertNotIn("Acme Biotech B.V.", texts)
+        ref = self.draft_and_ref(shown)[1]
+        self.assertNotEqual(ref, old_ref)
+        call = {"draft_id": draft, "customer": "New Name B.V.", "approval_ref": ref}
+        lines = self.ok_json("describe_call", {"tool": "invoice_finalize", "arguments": call})["lines"]
+        self.assertEqual([row["value"] for row in lines], [
+            "Renamed B.V. (example)", "New Name B.V. (acme)", "€ 10.596,99"])
+        self.assertIn("it is for New Name B.V. (acme)", self.fails(
+            "invoice_finalize", {**call, "customer": "Acme Biotech B.V."}))
+        self.assertEqual(self.ok_json("invoice_finalize", call)["invoice_number"], "INV-2026-0002")
+
     def test_edit_and_discard_refuse_locked_draft(self):
         draft, _ = self.new(items=ITEMS)
         with mock.patch.object(finalize, "is_draft_locked", return_value=True):
@@ -810,6 +893,43 @@ class TestDrafts(ToolsTestBase):
         with open(path, "rb") as f:
             self.assertTrue(f.read().startswith(b"%PDF"))
         self.assertEqual([n for n in os.listdir(self.outbox) if n.endswith(".part")], [])
+
+    def preview_texts(self, draft):
+        path = self.ok("invoice_preview", {"draft_id": draft}).removeprefix("Path: ")
+        with open(path, "rb") as f:
+            return [t["text"] for t in pdfparse.texts(f.read())]
+
+    def test_preview_shows_what_was_approved_once_a_finalize_has_started(self):
+        for step in ("finalizing", "invoice"):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+                approved = self.preview_texts(draft)
+                self.assertIn("Acme Biotech B.V.", approved)
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                self.assertEqual(self.preview_texts(draft), approved)
+                self.finalize(draft, ref)       # or the next round would stop in this claim
+
+    def test_preview_shows_what_was_approved_when_the_finalize_completes_meanwhile(self):
+        # The preview takes no lock: another call may complete the claim between its reads.
+        draft, ref = self.new(items=ITEMS, invoice_date="2026-11-30")
+        approved = self.preview_texts(draft)
+        self.interrupt("finalizing", draft, ref)
+        self.setup_customer(name="Renamed B.V.")
+        meanwhile = [finalize.resume_pending]
+
+        def then_complete(read):
+            def run(*args):
+                found = read(*args)
+                if meanwhile:
+                    meanwhile.pop()()
+                return found
+            return run
+        with (mock.patch.object(ledger, "claims", then_complete(ledger.claims)),
+              mock.patch.object(ledger, "invoices", then_complete(ledger.invoices))):
+            self.assertEqual(self.preview_texts(draft), approved)
+        self.assertEqual(store.listdir("finalizing/example"), [])       # it did complete
 
     def test_list_and_get_with_legacy(self):
         store.write_json(f"invoices/example/{LEGACY['invoice_number']}.json", LEGACY)

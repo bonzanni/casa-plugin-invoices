@@ -127,6 +127,20 @@ class TestFinalize(DescribeBase):
             line("Invoice", f"{claim[:-5]} (number already assigned), {TOTAL}")])
         self.assertEqual(self.files(), before)
 
+    def test_a_retry_after_a_rename_is_described_with_the_customer_approved(self):
+        for n, step in enumerate(("finalizing", "invoice"), start=1):
+            with self.subTest(step):
+                self.setup_customer()
+                draft, ref = self.new(items=ITEMS)
+                self.interrupt(step, draft, ref)
+                self.setup_customer(name="Renamed B.V.")
+                self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
+                    line("From", SENDER), line("Customer", NAMED),
+                    line("Invoice", f"INV-2026-000{n} (number already assigned), {TOTAL}")])
+                self.assertEqual(self.describe("invoice_finalize",
+                                               self.args(draft, ref, "Renamed B.V.")), [])
+                self.finalize(draft, ref)
+
     def test_an_open_claim_of_another_company_is_described(self):
         self.setup_second()
         draft, ref = self.new(items=ITEMS, company="second")
