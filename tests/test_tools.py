@@ -1,5 +1,5 @@
 # tests/test_tools.py
-"""The 14 tools through the JSON-RPC dispatcher, on a temp data dir."""
+"""The tools through the JSON-RPC dispatcher, on a temp data dir."""
 import json
 import os
 import pathlib
@@ -251,7 +251,7 @@ class TestErrors(ToolsTestBase):
         out = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["id"] for r in out], [7, 8], out)
         self.assertEqual(out[0]["error"]["code"], -32603)
-        self.assertEqual(len(out[1]["result"]["tools"]), 14)
+        self.assertEqual(len(out[1]["result"]["tools"]), 15)
 
     def test_read_tools_skip_a_record_deleted_while_listing(self):
         self.setup_company()
@@ -268,7 +268,7 @@ class TestErrors(ToolsTestBase):
     def test_tools_list(self):
         resp = invoices_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         listed = resp["result"]["tools"]
-        self.assertEqual(len(listed), 14)
+        self.assertEqual(len(listed), 15)
         for t in listed:
             self.assertEqual(t["inputSchema"]["type"], "object", t["name"])
             self.assertTrue(t["description"], t["name"])

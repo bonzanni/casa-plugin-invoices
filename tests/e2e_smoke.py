@@ -2,7 +2,7 @@
 # tests/e2e_smoke.py
 """End-to-end smoke: the real server as a subprocess over stdio.
 
-initialize -> tools/list (14) -> setup -> new -> preview -> finalize, then
+initialize -> tools/list (15) -> setup -> new -> preview -> describe -> finalize, then
 checks the published PDF in the temp handoff dir. Run: python3.11 tests/e2e_smoke.py
 """
 import json
@@ -66,7 +66,7 @@ def main():
             print("initialize:", init["result"]["serverInfo"])
             srv.notify("notifications/initialized")
             listed = srv.request("tools/list")["result"]["tools"]
-            assert len(listed) == 14, [t["name"] for t in listed]
+            assert len(listed) == 15, [t["name"] for t in listed]
             print(f"tools/list: {len(listed)} tools")
 
             srv.call("invoice_company_set", {"fields": {
@@ -92,9 +92,16 @@ def main():
             assert os.path.dirname(ppath) == outbox and os.path.isfile(ppath), preview
             print("preview:", ppath)
 
-            pkg = json.loads(srv.call("invoice_finalize", {"draft_id": draft,
-                                                           "customer": "Acme Biotech B.V.",
-                                                           "approval_ref": ref}))
+            approved = {"draft_id": draft, "customer": "Acme Biotech B.V.", "approval_ref": ref}
+            card = json.loads(srv.call("describe_call", {"tool": "invoice_finalize",
+                                                         "arguments": approved}))
+            assert card == {"lines": [
+                {"label": "Customer", "value": "Acme Biotech B.V. (acme)"},
+                {"label": "Period", "value": "December 2026"},
+                {"label": "Total", "value": "€ 10.527,00"}]}, card
+            print("card lines:", card["lines"])
+
+            pkg = json.loads(srv.call("invoice_finalize", approved))
             print("package:", json.dumps(pkg, indent=2, ensure_ascii=False))
             assert pkg["invoice_number"] == "INV-2026-0012", pkg
             assert pkg["total"] == "10527.00", pkg
