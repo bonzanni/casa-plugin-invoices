@@ -371,14 +371,46 @@ class TestCompanies(ToolsTestBase):
 
     def test_get_needs_the_company_once_there_are_two(self):
         self.setup_company()
-        self.assertEqual(self.ok_json("invoice_company_get")["id"], "example")
+        self.assertEqual(self.ok_json("invoice_company_get")["company"]["id"], "example")
         self.setup_second()
         self.assertEqual(self.fails("invoice_company_get"),
                          "error: company: say which one (example, second)")
-        self.assertEqual(self.ok_json("invoice_company_get", {"company": "second"}),
+        self.assertEqual(self.ok_json("invoice_company_get", {"company": "second"})["company"],
                          store.read_json("companies/second.json"))
-        self.assertEqual(self.ok_json("invoice_company_get", {"company": "example"}),
+        self.assertEqual(self.ok_json("invoice_company_get", {"company": "example"})["company"],
                          store.read_json("companies/example.json"))
+
+    def test_get_says_the_next_number_not_the_starting_number(self):
+        year = self.year
+        self.setup_company(last_invoice_number=f"INV-{year}-0011")
+        self.setup_customer()
+        issued = [self.finalize(*self.new(items=ITEMS, invoice_date=f"{year}-01-15"))
+                  ["invoice_number"] for _ in range(4)]
+        self.assertEqual(issued, [f"INV-{year}-{seq:04}" for seq in range(12, 16)])
+        out = self.ok_json("invoice_company_get")
+        self.assertEqual(out, {"company": store.read_json("companies/example.json"),
+                               "next_invoice_number": f"INV-{year}-0016"})
+        self.assertEqual(out["company"]["numbering"]["next_seq"], 12)
+        self.assertEqual(self.ok_json("invoice_company_set", {"company": "example", "fields": {}}),
+                         out)
+
+    def test_get_takes_the_year_from_the_companys_time_zone(self):
+        self.ok("invoice_company_set", {"company": "example", "fields": {
+            **COMPANY, "timezone": "Pacific/Auckland"}})
+        self.setup_second()
+        self.issue("example", "INV-2026-0003")
+        self.issue("second", "INV-2026-0003")
+        with mock.patch.object(tools.model, "today", lambda zone: (
+                "2027-01-01" if zone == "Pacific/Auckland" else "2026-12-31")):
+            for cid, number in (("example", "INV-2027-0001"), ("second", "INV-2026-0004")):
+                self.assertEqual(self.ok_json("invoice_company_get", {"company": cid})
+                                 ["next_invoice_number"], number)
+
+    def test_the_descriptions_tell_the_starting_number_from_the_next_one(self):
+        for name in ("invoice_company_get", "invoice_company_set"):
+            text = invoices_server.TOOLS[name]["description"]
+            self.assertIn("next_seq is a starting number", text, name)
+            self.assertIn("next_invoice_number is what the next invoice gets", text, name)
 
     def test_get_before_setup_and_of_an_unknown_company(self):
         self.assertEqual(self.ok("invoice_company_get"),
@@ -450,7 +482,7 @@ class TestCompanies(ToolsTestBase):
         self.setup_company()
         self.assertEqual(self.fails("invoice_company_set", {"fields": {"bank": "Other"}}),
                          "error: company: is required")
-        self.assertEqual(self.ok_json("invoice_company_get")["bank"], COMPANY["bank"])
+        self.assertEqual(self.ok_json("invoice_company_get")["company"]["bank"], COMPANY["bank"])
 
     def test_set_refuses_another_id_in_the_fields(self):
         self.assertIn("company id: cannot be changed", self.fails(
@@ -598,7 +630,8 @@ class TestCompanies(ToolsTestBase):
         self.setup_company(last_invoice_number=f"INV-{self.year}-0041")
         self.assertIn("numbering: cannot be cleared", self.fails(
             "invoice_company_set", {"company": "example", "fields": {"numbering": None}}))
-        self.assertEqual(self.ok_json("invoice_company_get")["numbering"]["next_seq"], 42)
+        self.assertEqual(
+            self.ok_json("invoice_company_get")["company"]["numbering"]["next_seq"], 42)
 
     def test_a_starting_year_cannot_be_cleared_through_the_tool(self):
         self.setup_company(last_invoice_number=f"INV-{self.year}-0041")
@@ -642,7 +675,7 @@ class TestCompanies(ToolsTestBase):
                    for n in ("list", "get", "set")}
         self.assertEqual({n: (sorted(t["schema"]["properties"]), t["schema"]["required"],
                               t["writes"]) for n, t in schemas.items()},
-                         {"list": ([], [], False), "get": (["company"], [], False),
+                         {"list": ([], [], False), "get": (["company"], [], True),
                           "set": (["company", "fields", "last_invoice_number"],
                                   ["company", "fields"], True)})
 
@@ -805,7 +838,7 @@ class TestCompany(ToolsTestBase):
         self.assertIn("invoice_company_set", self.ok("invoice_company_get"))
         self.setup_company()
         self.ok("invoice_company_set", {"company": "example", "fields": {"bank": "ING"}})
-        got = self.ok_json("invoice_company_get")
+        got = self.ok_json("invoice_company_get")["company"]
         self.assertEqual(got["bank"], "ING")
         self.assertEqual(got["name"], COMPANY["name"])
 

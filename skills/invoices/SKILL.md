@@ -40,7 +40,9 @@ message, and **always ask for the last invoice number already used in the series
 it cannot be changed later: it is on every summary, in the folder names and in every
 request id. Then call `invoice_company_set` with that id as `company`, the fields and
 `last_invoice_number`; numbering continues after it. The result names the next
-invoice number; tell the operator. Another company is set up the same way, with its
+invoice number; tell the operator. When asked for a company's next number later, report
+`next_invoice_number` from `invoice_company_get`, not `next_seq`, which is only a
+starting number. Another company is set up the same way, with its
 own id and its own last invoice number. To change an existing company, pass its id:
 a new id creates a new company.
 

@@ -56,7 +56,8 @@ class TestManifest(unittest.TestCase):
     def test_writes_flags(self):
         writers = {n for n, t in invoices_server.TOOLS.items() if t["writes"]}
         self.assertEqual(writers, {
-            "invoice_company_set", "invoice_customer_set", "invoice_customer_remove",
+            "invoice_company_get", "invoice_company_set", "invoice_customer_set",
+            "invoice_customer_remove",
             "invoice_new", "invoice_edit", "invoice_discard", "invoice_finalize",
             "invoice_get", "invoice_preview", "invoice_package"})
 
