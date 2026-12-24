@@ -18,8 +18,9 @@ used n8n for the PDF and the email.
   series, and one customer list they share. Each customer has billing details, VAT
   handling and the email recipients (to, cc, bcc) for their invoices.
 - **"Invoice Acme like last time, no travel this month"**: a new draft copies the
-  customer's last invoice, moves the period one month on, and you only say what
-  differs. Drafts can also start from scratch or from any earlier invoice.
+  last invoice the customer got from the sending company, moves the period one month
+  on, and you only say what differs. Drafts can also start from scratch or from any
+  earlier invoice.
 - A new draft comes from the company that invoiced the customer before. When more
   than one company has, or there are several and the customer is new, you are asked
   which one. An open draft can be moved to another company of the same currency.

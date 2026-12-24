@@ -51,10 +51,16 @@ for a `vat_note` to print on the invoice (e.g. "VAT reverse-charged").
 ## Making an invoice
 
 "Invoice X" means `invoice_new` for that customer. By default it copies the lines of
-the customer's last invoice and moves the period one month on, so the operator only
-says what differs ("no travel this month", "fee is 13000"). Pass `period`,
-`invoice_date` or `items` only when the operator gave them. For a first invoice or a
-fresh start use `from: "none"` with the items.
+the last invoice the customer got from the sender and moves the period one month on,
+so the operator only says what differs ("no travel this month", "fee is 13000"). With
+`company`, that is the named company's last invoice for this customer, even if another
+company sent a later one; only when the named company never invoiced them is it the
+customer's latest from any company. When the operator wants the lines of another
+company's invoice ("like last time, but from the other company"), pass that invoice as
+`from: "<company>/<number>"` together with the sender as `company`: without `company`,
+the copied invoice's own company sends it. Pass `period`, `invoice_date` or `items`
+only when the operator gave them. For a first invoice or a fresh start use
+`from: "none"` with the items.
 
 Pass `company` only when the operator named the sender. If `invoice_new` is refused
 because more than one company has invoiced the customer, ask the operator which one

@@ -328,7 +328,8 @@ def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]
 @tool("invoice_new",
       "Start a draft for a customer and return its summary (show it verbatim). "
       "company: sender company id. from: \"last\" (default when the customer has a previous "
-      "invoice: copies its lines and moves the period one month on), <number> or "
+      "invoice: copies the lines of the sender's last invoice for this customer, or of the "
+      "customer's latest when that sender has none, and moves the period one month on), <number> or "
       "<company>/<number> to copy, or \"none\" (then "
       "items are required). items replace the copied lines. period: \"2026-11\" or "
       "\"November 2026\". invoice_date: YYYY-MM-DD, default today.",
