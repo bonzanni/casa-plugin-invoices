@@ -20,7 +20,9 @@ the README.
 - The package carries `company_id`, and its `request_id` is now
   `invoice:<company>:<number>`.
 - `numbering: null` is refused, so a company's numbering cannot be reset to the
-  defaults by clearing it.
+  defaults by clearing it. A stored starting year can no longer be cleared with
+  `seq_year: null` either, which dropped the starting number; to correct a starting
+  number, set `last_invoice_number`, or `next_seq` with its year.
 - Data is kept per company: `companies/<id>.json`, `invoices/<company>/` and
   `finalizing/<company>/`.
 
