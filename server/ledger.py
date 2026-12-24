@@ -48,25 +48,29 @@ def _folders(root: str, company_id: str | None = None) -> list[str]:
             and os.path.isdir(store.path(root, cid))]
 
 
+def read(root: str, company_id: str, number: str) -> dict | None:
+    """The record `<root>/<company_id>/<number>.json` ("invoices" or "finalizing"), or
+    None when there is none. Every read of one goes through here: a record must be where
+    it says it is, or a copy under another name or company would be taken for that
+    invoice. One that stores no company_id gets its folder's, in memory only."""
+    rel = f"{root}/{company_id}/{number}.json"
+    record = store.read_json(rel)
+    if record is None:
+        return None
+    if not isinstance(record, dict):
+        raise store.StoreError(f"{rel}: not an invoice record")
+    if record.get("invoice_number", number) != number:
+        raise store.StoreError(f"{rel}: not the record of {number}")
+    if record.get("company_id", company_id) != company_id:
+        raise store.StoreError(f"{rel}: not a record of company {company_id}")
+    record["company_id"] = company_id
+    return record
+
+
 def _records(root: str, company_id: str | None) -> list[dict]:
-    records = []
-    for cid in _folders(root, company_id):
-        folder = f"{root}/{cid}"
-        for number in _json_stems(folder):
-            rel = f"{folder}/{number}.json"
-            record = store.read_json(rel)
-            if record is not None:  # A claim can disappear between listing and reading.
-                if not isinstance(record, dict):
-                    raise store.StoreError(f"{rel}: not an invoice record")
-                # A record must be where it says it is: finalize and recovery would act on
-                # a copy under another name or company as if it were that invoice.
-                if record.get("invoice_number", number) != number:
-                    raise store.StoreError(f"{rel}: not the record of {number}")
-                if record.get("company_id", cid) != cid:
-                    raise store.StoreError(f"{rel}: not a record of company {cid}")
-                record["company_id"] = cid
-                records.append(record)
-    return records
+    found = (read(root, cid, number) for cid in _folders(root, company_id)
+             for number in _json_stems(f"{root}/{cid}"))
+    return [r for r in found if r is not None]  # A claim can disappear between listing and reading.
 
 
 def invoices(company_id: str | None = None) -> list[dict]:

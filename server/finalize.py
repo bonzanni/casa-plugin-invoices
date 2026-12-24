@@ -73,7 +73,7 @@ def complete(record: dict) -> None:
     n = record["invoice_number"]
     invoice_path = ledger.invoice_rel(company_id, n)
     claim_path = ledger.claim_rel(company_id, n)
-    existing = store.read_json(invoice_path)
+    existing = ledger.read("invoices", company_id, n)
     if existing is None:
         # Always render from the frozen content (deterministic), never trust
         # bytes already on disk: the PDF must be exactly the approved content.
@@ -199,7 +199,7 @@ def package(company_id: str, number: str) -> dict:
     if not model.is_company_id(company_id):
         raise ValidationError(f"not a company id: {company_id!r}")
     n = _check_number(number)
-    rec = store.read_json(ledger.invoice_rel(company_id, n))
+    rec = ledger.read("invoices", company_id, n)
     if rec is None:
         raise ValidationError(f"no invoice {company_id}/{n}")
     if rec.get("legacy"):

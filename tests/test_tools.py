@@ -895,6 +895,44 @@ class TestSenders(ToolsTestBase):
         self.assertNotIn("source_company", view)
         self.assertNotIn("source_invoice", view)
 
+    def copy_issued(self, source, target):
+        """The issued JSON and PDF of `source` (<company>/<number>) placed as `target`."""
+        for ext in ("json", "pdf"):
+            with open(store.path(f"invoices/{source}.{ext}"), "rb") as f:
+                store.write_bytes(f"invoices/{target}.{ext}", f.read())
+
+    def test_an_invoice_copied_to_another_company_is_refused_by_reference(self):
+        self.both()
+        number = "INV-2026-0001"
+        draft, ref = self.new(company="second", items=self.LICENCE, invoice_date="2026-10-31",
+                              **{"from": "none"})
+        pkg = self.finalize(draft, ref)
+        view = self.ok_json("invoice_get", {"id": f"second/{number}"})
+        self.copy_issued(f"second/{number}", f"example/{number}")
+        refused = f"error: invoices/example/{number}.json: not a record of company example"
+        for tool, args in (("invoice_get", {"id": f"example/{number}"}),
+                           ("invoice_package", {"invoice_number": f"example/{number}"}),
+                           ("invoice_new", {"customer": "acme", "from": f"example/{number}"}),
+                           ("invoice_finalize", {"draft_id": draft, "customer": "acme",
+                                                 "approval_ref": ref})):
+            self.assertEqual(self.fails(tool, args), refused, tool)
+        self.assertEqual(self.ok_json("describe_call", {"tool": "invoice_finalize", "arguments": {
+            "draft_id": draft, "customer": "acme", "approval_ref": ref}}), {"lines": []})
+        self.assertEqual(self.ok_json("invoice_get", {"id": f"second/{number}"}), view)
+        again = self.ok_json("invoice_package", {"invoice_number": f"second/{number}"})
+        self.assertEqual({**again, "pdf_path": None}, {**pkg, "pdf_path": None})
+
+    def test_an_invoice_stored_under_another_number_is_refused_by_reference(self):
+        self.setup_company()
+        self.issue("example")
+        self.copy_issued("example/INV-2026-0001", "example/INV-2026-0007")
+        for tool, key in (("invoice_get", "id"), ("invoice_package", "invoice_number")):
+            for ref in ("INV-2026-0007", "example/INV-2026-0007"):
+                self.assertEqual(self.fails(tool, {key: ref}),
+                                 "error: invoices/example/INV-2026-0007.json: "
+                                 "not the record of INV-2026-0007")
+            self.ok(tool, {key: "INV-2026-0001"})
+
     def test_a_key_nothing_has_says_what_was_looked_for(self):
         self.issue_both()
         for key, text in (("ZZZZ", "no draft or invoice ZZZZ"),

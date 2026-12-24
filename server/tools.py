@@ -289,10 +289,7 @@ def _draft_company(draft: dict) -> dict:
 
 
 def _issued(ref) -> dict:
-    company_id, number = ledger.resolve(ref)
-    record = store.read_json(ledger.invoice_rel(company_id, number))
-    record["company_id"] = company_id
-    return record
+    return ledger.read("invoices", *ledger.resolve(ref))
 
 
 def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]:

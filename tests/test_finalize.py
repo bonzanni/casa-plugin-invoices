@@ -402,6 +402,25 @@ class TestFinalize(FinalizeTestBase):
         pkg = self.finalize(*other)
         self.assertEqual((pkg["company_id"], pkg["request_id"]), ("example", f"invoice:example:{n}"))
 
+    def test_an_issued_file_that_is_not_the_claims_invoice_is_named(self):
+        n = "INV-2026-0001"
+        draft_id, ref = self.new_draft(company="second")
+        self.crash_at("invoice")
+        with self.assertRaises(Crash):
+            self.finalize(draft_id, ref)
+        finalize._STEP_HOOK = None
+        path, claim_path = f"invoices/second/{n}.json", f"finalizing/second/{n}.json"
+        issued, claim = store.read_json(path), store.read_json(claim_path)
+        # The content is the claim's, so only the check on reading can tell.
+        for wrong, text in (({"company_id": "example"}, "not a record of company second"),
+                            ({"invoice_number": "INV-2026-0009"}, f"not the record of {n}")):
+            with self.subTest(wrong=wrong):
+                store.write_json(path, {**issued, **wrong})
+                with self.assertRaisesRegex(store.StoreError, f"^{path}: {text}$"):
+                    finalize.resume_pending()
+                self.assertEqual(store.read_json(claim_path), claim)
+                self.assertTrue(store.exists(f"drafts/{draft_id}.json"))
+
     def test_resume_precedes_even_the_first_lookup(self):
         draft = self.new_draft()
         with mock.patch.object(finalize, "resume_pending", side_effect=Crash) as resume, \
