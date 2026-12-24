@@ -167,6 +167,9 @@ invoice year (for example, `"seq": 12, "seq_year": 2025`). Otherwise two limits 
 - The new pattern can read digits in an old number as part of the sequence and skip unused numbers.
 - A year other than the current one can restart at 1 if the new pattern matches none of its old numbers.
 
+For such invoices a `next_seq` given together with the new pattern can also start the
+current year below what was already issued.
+
 ## Upgrading from 0.4.0
 
 The data layout changed, and 0.5.0 does not read the old one. Nothing is converted
