@@ -1,0 +1,98 @@
+"""Read-only views of companies, issued invoices and open finalize claims."""
+import os
+
+import model
+import store
+
+
+def _json_stems(folder: str) -> list[str]:
+    return [name.removesuffix(".json") for name in store.listdir(folder)
+            if not name.startswith(".") and name.endswith(".json")
+            and os.path.isfile(store.path(folder, name))]
+
+
+def company_ids() -> list[str]:
+    return [cid for cid in _json_stems("companies") if model.is_company_id(cid)]
+
+
+def company(company_id: str) -> dict:
+    if model.is_company_id(company_id):
+        record = store.read_json(f"companies/{company_id}.json")
+        if record is not None:
+            return record
+    raise model.ValidationError(f"no company {company_id} (see invoice_company_list)")
+
+
+def companies() -> list[dict]:
+    return [company(cid) for cid in company_ids()]
+
+
+def invoice_rel(company_id: str, number: str, ext: str = "json") -> str:
+    return f"invoices/{company_id}/{number}.{ext}"
+
+
+def claim_rel(company_id: str, number: str) -> str:
+    return f"finalizing/{company_id}/{number}.json"
+
+
+def _folders(root: str, company_id: str | None = None) -> list[str]:
+    names = store.listdir(root) if company_id is None else [company_id]
+    return [cid for cid in names if model.is_company_id(cid)
+            and os.path.isdir(store.path(root, cid))]
+
+
+def _records(root: str, company_id: str | None) -> list[dict]:
+    records = []
+    for cid in _folders(root, company_id):
+        folder = f"{root}/{cid}"
+        for number in _json_stems(folder):
+            record = store.read_json(f"{folder}/{number}.json")
+            if record is not None:  # A claim can disappear between listing and reading.
+                record["company_id"] = cid
+                records.append(record)
+    return records
+
+
+def invoices(company_id: str | None = None) -> list[dict]:
+    return _records("invoices", company_id)
+
+
+def claims(company_id: str | None = None) -> list[dict]:
+    return _records("finalizing", company_id)
+
+
+def numbers(company_id: str) -> list[str]:
+    return [number for root in ("invoices", "finalizing")
+            for cid in _folders(root, company_id)
+            for number in _json_stems(f"{root}/{cid}")]
+
+
+def resolve(ref) -> tuple[str, str]:
+    """Resolve a bare or company-qualified number to one issued invoice."""
+    missing = model.ValidationError(f"no invoice {ref}")
+    if not isinstance(ref, str) or "\x00" in ref:
+        raise missing
+    parts = ref.split("/")
+    if len(parts) > 2 or any(not part or part.startswith(".") for part in parts):
+        raise missing
+    number = parts[-1]
+    if len(parts) == 2:
+        if not model.is_company_id(parts[0]):
+            raise missing
+        candidates = [parts[0]]
+    else:
+        candidates = sorted(set(_folders("finalizing")) | set(_folders("invoices")))
+
+    matches = [cid for cid in candidates
+               if os.path.isfile(store.path(claim_rel(cid, number)))
+               or os.path.isfile(store.path(invoice_rel(cid, number)))]
+    if not matches:
+        raise missing
+    if len(matches) > 1:
+        choices = ", ".join(f"{cid}/{number}" for cid in matches)
+        raise model.ValidationError(f"ambiguous invoice {ref}: use one of {choices}")
+    cid = matches[0]
+    if not os.path.isfile(store.path(invoice_rel(cid, number))):
+        raise model.ValidationError(
+            f"invoice {cid}/{number}: that finalize is not complete; finalize the draft again")
+    return cid, number
