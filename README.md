@@ -136,7 +136,8 @@ reads and is not meant for a conversation. An older Casa ignores the declaration
   leaves a gap.
 - The files are the truth: the next number is one past the company's highest issued
   number of the year, and never below the floor set at setup (the last number you
-  already used).
+  already used). `next_seq` and `last_invoice_number` can raise the next number, with a
+  new pattern too, but never bring it below what was already issued that year.
 - Finalize runs under a lock shared by every session and writes a recoverable claim
   first; if it is interrupted, the next finalize completes that invoice before
   assigning any new number. Finalizing the same draft twice returns the same invoice.

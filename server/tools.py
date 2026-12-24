@@ -169,8 +169,9 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
       "(nl-NL, de-DE, en-GB, en-US), timezone, numbering {pattern (\"INV-{YYYY}-{seq:4}\"), "
       "next_seq, seq_year}. At first setup ask for the last invoice number already used "
       "in the series and pass it as last_invoice_number; numbering then continues after it. "
-      "Changing numbering.pattern continues the current series at its next number unless "
-      "next_seq is given too.",
+      "Changing numbering.pattern continues the current series at its next number; next_seq "
+      "and last_invoice_number can raise that number, never bring it below what was already "
+      "issued that year.",
       {**COMPANY_ARG, "fields": {"type": "object", "description": "Company fields to set."},
        "last_invoice_number": {"type": "string",
                                "description": "Last number already issued, e.g. INV-2026-0041."}},

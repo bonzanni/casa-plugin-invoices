@@ -772,6 +772,25 @@ class TestCompany(ToolsTestBase):
             "pattern": "F{YYYY}.{seq:3}", "next_seq": 7}}})
         self.assertEqual(out["company"]["numbering"]["next_seq"], 7)
 
+    def test_a_starting_number_with_a_new_pattern_never_lowers_the_series(self):
+        year = int(tools.model.today("Europe/Amsterdam")[:4])
+        self.setup_company()
+        self.setup_second()
+        self.setup_customer()
+        new = {"pattern": "B{YYYY}-{seq:4}"}
+
+        def issue(cid):
+            return self.finalize(*self.new(company=cid, items=ITEMS, invoice_date=f"{year}-01-15"))
+        for cid, change in (
+                ("example", {"fields": {"numbering": {**new, "next_seq": 1}}}),
+                ("second", {"fields": {"numbering": new}, "last_invoice_number": f"B{year}-0001"})):
+            with self.subTest(cid):
+                for _ in range(3):
+                    issue(cid)
+                out = self.ok_json("invoice_company_set", {"company": cid, **change})
+                self.assertEqual(out["next_invoice_number"], f"B{year}-0004")
+                self.assertEqual(issue(cid)["invoice_number"], f"B{year}-0004")
+
     def test_company_get_and_partial_update(self):
         self.assertIn("invoice_company_set", self.ok("invoice_company_get"))
         self.setup_company()
