@@ -80,3 +80,44 @@ class TestLedger(unittest.TestCase):
         for company_id in ("zz", "A/b"):
             with self.assertRaisesRegex(model.ValidationError, "no company"):
                 ledger.company(company_id)
+
+    def test_a_qualified_reference_stays_with_its_company(self):
+        store.write_json("invoices/a/N1.json", {})
+        store.write_json("invoices/b/N2.json", {})
+        with self.assertRaisesRegex(model.ValidationError, r"^no invoice b/N1$"):
+            ledger.resolve("b/N1")
+
+    def test_one_company_is_listed_without_the_others(self):
+        for root in ("invoices", "finalizing"):
+            store.write_json(f"{root}/a/N1.json", {"n": 1})
+            store.write_json(f"{root}/b/N2.json", {"n": 2})
+        self.assertEqual(ledger.invoices("b"), [{"n": 2, "company_id": "b"}])
+        self.assertEqual(ledger.claims("b"), [{"n": 2, "company_id": "b"}])
+
+    def test_a_malformed_reference_is_refused_even_where_a_file_would_match(self):
+        for rel in ("a/N1", "a/.N1", "a/", "A/N1"):
+            store.write_json(f"invoices/{rel}.json", {})
+        for ref in ("a/b/N1", "x/a/N1", "a/.N1", ".N1", "a/", "/N1", "A/N1", "", "N\x00"):
+            with self.subTest(ref=ref):
+                with self.assertRaises(model.ValidationError) as refused:
+                    ledger.resolve(ref)
+                self.assertEqual(str(refused.exception), f"no invoice {ref}")
+
+    def test_stray_files_and_folders_are_ignored(self):
+        for root in ("invoices", "finalizing"):
+            for rel in ("a/N1.json", "a/N1.pdf", "a/.tmp.json", "Bad/N9.json"):
+                store.write_json(f"{root}/{rel}", {})
+        self.assertEqual(ledger.numbers("a"), ["N1", "N1"])
+        self.assertEqual(ledger.invoices(), [{"company_id": "a"}])
+        self.assertEqual(ledger.claims(), [{"company_id": "a"}])
+        with self.assertRaisesRegex(model.ValidationError, r"^no invoice N9$"):
+            ledger.resolve("N9")
+
+    def test_a_file_whose_name_is_not_a_company_id_is_no_company(self):
+        store.write_json("companies/Bad.json", {"id": "Bad"})
+        self.assertEqual(ledger.company_ids(), [])
+        with self.assertRaisesRegex(model.ValidationError, r"^no company Bad "):
+            ledger.company("Bad")
+
+    def test_an_invoice_path_carries_the_extension_asked_for(self):
+        self.assertEqual(ledger.invoice_rel("a", "N", "pdf"), "invoices/a/N.pdf")
