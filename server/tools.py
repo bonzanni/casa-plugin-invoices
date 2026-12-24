@@ -332,8 +332,13 @@ def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]
       "<company>/<number> to copy, or \"none\" (then "
       "items are required). items replace the copied lines. period: \"2026-11\" or "
       "\"November 2026\". invoice_date: YYYY-MM-DD, default today.",
-      {**CUSTOMER_ARG, **COMPANY_ARG,
-       "from": {"type": "string", "description": "\"last\", an invoice number, or \"none\"."},
+      {**CUSTOMER_ARG,
+       "company": {"type": "string",
+                   "description": "Company id, e.g. example. Needed when more than one company "
+                                  "has billed this customer, or there are several companies "
+                                  "and no history."},
+       "from": {"type": "string",
+                "description": "\"last\", <number> or <company>/<number>, or \"none\"."},
        "period": {"type": "string"}, "invoice_date": {"type": "string"},
        "items": {"type": "array", "items": ITEM_SCHEMA}},
       ("customer",), writes=True)
@@ -427,6 +432,8 @@ def invoice_list(args):
             year = int(year)
         except (TypeError, ValueError):
             raise ValidationError(f"year: {year!r} is not a year") from None
+    if company_id is not None:
+        _company(company_id)            # an unknown company is refused, not an empty list
 
     def keep(rec):
         date = _field(rec, "invoice_date") or ""
@@ -570,7 +577,15 @@ def invoice_discard(args):
 # tool once with {"tool": <the protected tool>, "arguments": <the call's
 # arguments>} and shows the answer's lines first on the card:
 #
-#     {"lines": [{"label": "Customer", "value": "Acme B.V. (acme)"}]}
+#     {"lines": [{"label": "From", "value": "Example Holding B.V. (example)"},
+#                {"label": "Customer", "value": "Acme B.V. (acme)"},
+#                {"label": "Total", "value": "November 2026, € 10.164,00"}]}
+#
+# Those are the three lines of a finalize or a discard: the sender company, the
+# customer, and the total after the period when there is one. Once the draft has
+# a number the third line is "Invoice" and starts with it: "INV-2026-0001
+# (number already assigned), November 2026, € 10.164,00". A customer removal has
+# two: the customer, and how many invoices all the companies issued to it.
 #
 # What Casa takes: the whole result is that one JSON object; at most three
 # lines; a label of 1 to 32 characters and a value of 1 to 120. A line over a
@@ -585,16 +600,18 @@ def invoice_discard(args):
 # tool refuses on these checks: an `approval_ref` that is not the draft's
 # current one or a `customer` that is not the draft's (finalize, by the tool's
 # own checks), a draft that is being finalized (discard), a customer that still
-# has an open draft (remove), no company yet (finalize and discard). Other
-# refusals are not looked for.
+# has an open draft (remove), a draft whose company is gone (finalize and
+# discard). Other refusals are not looked for.
 #
-# A customer is shown as "Name (id)". The name is whatever `invoice_customer_set`
-# last wrote, which needs no approval; the id is the part no edit changes, and
-# it tells two customers of one name apart. So the id is never altered: lines
-# are given only for an id of the shape this plugin stores, under a record that
-# carries that same id. Only a name is ever cut, and marked where it is; any
-# other value that is empty, would not print as stored, or does not fit in a
-# line means no lines at all.
+# A company and a customer are shown as "Name (id)". The name is whatever
+# `invoice_company_set` or `invoice_customer_set` last wrote, which needs no
+# approval (for a draft with a number: the name frozen on that invoice); the id
+# is the part no edit changes, and it tells two of one name apart. So the id is
+# never altered: lines are given only for an id of the shape this plugin stores,
+# under a record that carries that same id. An issued invoice's company id is
+# the folder it lies in, never one read from its content. Only a name is ever
+# cut, and marked where it is; any other value that is empty, would not print as
+# stored, or does not fit in a line means no lines at all.
 #
 # A line says what the record was when the card was written. The approval
 # covers the call's arguments, as before.
@@ -609,10 +626,10 @@ def _plain(text) -> str:
 
 
 def _named(name, cid) -> str:
-    """`Name (id)` for an id this plugin stores (at most 40 characters, so the
-    two always fit). A name too long for a card line is cut; the id never is."""
+    """`Name (id)` for a company or customer id this plugin stores (at most 40
+    characters, so the two always fit). A name too long for a card line is cut; the id never is."""
     if not model.is_customer_id(cid):
-        raise ValidationError(f"customer id {cid!r} is not one this plugin stores")
+        raise ValidationError(f"id {cid!r} is not one this plugin stores")
     name = _plain(name or "")
     room = LINE_VALUE_MAX - len(cid) - 3                # " (" and ")"
     if not name or name == cid:
@@ -630,6 +647,14 @@ def _stored_customer(cid) -> dict:
     return customer
 
 
+def _stored_company(company_id) -> dict:
+    """The company stored under `company_id`, when the record carries that id itself."""
+    company = _company(company_id)
+    if company.get("id") != company_id:
+        raise ValidationError(f"companies/{company_id}.json is another company's record")
+    return company
+
+
 def _line(label: str, value: str) -> dict:
     """A card line, for a value that is shown exactly as it is; else ValidationError."""
     if not isinstance(value, str) or value != _plain(value) or len(value) > LINE_VALUE_MAX:
@@ -637,45 +662,47 @@ def _line(label: str, value: str) -> dict:
     return {"label": label, "value": value}
 
 
-def _invoice_lines(name, cid, period, total: str, number=None) -> list[dict]:
-    lines = [_line("Customer", _named(name, cid))]
-    month = model.period_label(period) if period else None
-    if number is not None:
-        lines.append(_line("Invoice", ", ".join(
-            filter(None, [f"{number} (number already assigned)", month]))))
-    elif month:
-        lines.append(_line("Period", month))
-    return lines + [_line("Total", total)]
+def _invoice_lines(sender: str, customer: str, period, total: str, number=None) -> list[dict]:
+    """The three lines of a draft; `sender` and `customer` as `_named` gives them."""
+    parts = [f"{number} (number already assigned)"] if number is not None else []
+    if period:
+        parts.append(model.period_label(period))
+    return [_line("From", sender), _line("Customer", customer),
+            _line("Total" if number is None else "Invoice", ", ".join([*parts, total]))]
 
 
 def _describe_finalize(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    issued = [r for r in _records("invoices") + _records("finalizing")
+    issued = [r for r in ledger.invoices() + ledger.claims()
               if r.get("source_draft") == draft_id and isinstance(r.get("content"), dict)]
     if issued:                          # finalize hands that invoice back
         content, number = issued[0]["content"], issued[0]["invoice_number"]
+        company_id = issued[0]["company_id"]
     else:
-        draft = _draft(draft_id)
-        content, number = _content(draft, _company(), _customer(draft["customer_id"])), None
+        draft, number = _draft(draft_id), None
+        company_id = draft["company_id"]
+        content = _content(draft, _stored_company(company_id), _customer(draft["customer_id"]))
     if invoice.compute_ref(content) != args.get("approval_ref"):
         return []
     _check_finalize_customer(draft_id, args.get("customer"))
     company = content["company"]
-    total = model.format_money(content["totals"]["total"], company["currency"],
-                               company["locale"])
-    return _invoice_lines(content["customer"]["name"], content["customer_id"],
-                          content.get("period"), total, number)
+    return _invoice_lines(_named(company["name"], company_id),
+                          _named(content["customer"]["name"], content["customer_id"]),
+                          content.get("period"), _money(content["totals"]["total"], company),
+                          number)
 
 
 def _describe_discard(args: dict) -> list[dict]:
     draft_id = _key(args.get("draft_id"), "draft_id")
-    company, draft = _company(), _draft(draft_id)
+    draft = _draft(draft_id)
     if finalize.is_draft_locked(draft_id):
         return []
+    company = _stored_company(draft["company_id"])
     customer = _stored_customer(draft["customer_id"])
     total = invoice.totals(draft["line_items"], draft["vat_rate"], company["currency"])
-    return _invoice_lines(customer.get("name"), customer["id"], draft.get("period"),
-                          _money(total["total"], company))
+    return _invoice_lines(_named(company.get("name"), company["id"]),
+                          _named(customer.get("name"), customer["id"]),
+                          draft.get("period"), _money(total["total"], company))
 
 
 def _describe_customer_remove(args: dict) -> list[dict]:
@@ -683,7 +710,7 @@ def _describe_customer_remove(args: dict) -> list[dict]:
     cid = customer["id"]
     if any(d.get("customer_id") == cid for d in _records("drafts")):
         return []
-    mine = [r for r in _records("invoices") if _field(r, "customer_id") == cid]
+    mine = [r for r in ledger.invoices() if _field(r, "customer_id") == cid]
     issued = "none issued"
     if mine:
         latest = max((_field(r, "invoice_date") or "" for r in mine))
@@ -699,8 +726,8 @@ DESCRIBED = {"invoice_finalize": _describe_finalize, "invoice_discard": _describ
 @tool("describe_call",
       "For Casa, not for a conversation. Casa calls this itself while it writes the "
       "approval card of invoice_finalize, invoice_discard or invoice_customer_remove, "
-      "and shows the answer's lines first on the card: the customer, period and total "
-      "of the draft, or the customer and how many invoices it was issued. Reads only.",
+      "and shows the answer's lines first on the card: the sender, customer, period and "
+      "total of the draft, or the customer and how many invoices it was issued. Reads only.",
       {"tool": {"type": "string", "description": "The protected tool about to be called."},
        "arguments": {"type": "object", "description": "That call's arguments."}},
       setup=False)

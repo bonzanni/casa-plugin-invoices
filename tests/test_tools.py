@@ -1006,6 +1006,19 @@ class TestSenders(ToolsTestBase):
             self.assertEqual(schema["properties"]["company"]["type"], "string")
             self.assertNotIn("company", schema["required"])
         self.assertIn('"company"', invoices_server.TOOLS["invoice_edit"]["description"])
+        new = invoices_server.TOOLS["invoice_new"]["schema"]["properties"]
+        self.assertIn("<number> or <company>/<number>", new["from"]["description"])
+        self.assertIn("Needed when more than one company has billed this customer, or there are "
+                      "several companies and no history", new["company"]["description"])
+
+    def test_the_list_of_an_unknown_company_is_refused(self):
+        self.issue_both()
+        for given in ("Second Co", "ghost", ""):
+            self.assertEqual(self.fails("invoice_list", {"company": given}),
+                             f"error: no company {given} (see invoice_company_list)")
+        self.setup_company("third")             # known, with nothing issued
+        self.assertEqual(self.ok_json("invoice_list", {"company": "third"}),
+                         {"drafts": [], "invoices": []})
 
     def test_the_list_names_each_rows_company_and_formats_with_it(self):
         self.both(locale="en-US", currency="USD")

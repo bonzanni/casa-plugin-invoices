@@ -2,7 +2,7 @@
 # tests/e2e_smoke.py
 """End-to-end smoke: the real server as a subprocess over stdio.
 
-initialize -> tools/list (15) -> setup -> new -> preview -> describe -> finalize, then
+initialize -> tools/list (16) -> setup -> new -> preview -> describe -> finalize, then
 checks the published PDF in the temp handoff dir. Run: python3.11 tests/e2e_smoke.py
 """
 import json
@@ -66,10 +66,10 @@ def main():
             print("initialize:", init["result"]["serverInfo"])
             srv.notify("notifications/initialized")
             listed = srv.request("tools/list")["result"]["tools"]
-            assert len(listed) == 15, [t["name"] for t in listed]
+            assert len(listed) == 16, [t["name"] for t in listed]
             print(f"tools/list: {len(listed)} tools")
 
-            srv.call("invoice_company_set", {"fields": {
+            srv.call("invoice_company_set", {"company": "example", "fields": {
                 "name": "Example Holding B.V.", "address_lines": ["Voorbeeldstraat 1",
                                                                   "1234 AB Amsterdam"],
                 "country": "Netherlands", "email": "billing@example.com",
@@ -84,6 +84,7 @@ def main():
                 {"description": "Management fee", "qty": "1", "unit_price": "8400.00"},
                 {"description": "Travel expenses", "qty": "1", "unit_price": "300.00"}]})
             print(summary)
+            assert summary.splitlines()[1].startswith("From: "), summary
             draft = re.search(r"^Draft: (\S+)$", summary, re.M).group(1)
             ref = re.search(r"^Ref: (\S+)$", summary, re.M).group(1)
 
@@ -96,15 +97,16 @@ def main():
             card = json.loads(srv.call("describe_call", {"tool": "invoice_finalize",
                                                          "arguments": approved}))
             assert card == {"lines": [
+                {"label": "From", "value": "Example Holding B.V. (example)"},
                 {"label": "Customer", "value": "Acme Biotech B.V. (acme)"},
-                {"label": "Period", "value": "December 2026"},
-                {"label": "Total", "value": "€ 10.527,00"}]}, card
+                {"label": "Total", "value": "December 2026, € 10.527,00"}]}, card
             print("card lines:", card["lines"])
 
             pkg = json.loads(srv.call("invoice_finalize", approved))
             print("package:", json.dumps(pkg, indent=2, ensure_ascii=False))
             assert pkg["invoice_number"] == "INV-2026-0012", pkg
             assert pkg["total"] == "10527.00", pkg
+            assert pkg["request_id"].startswith("invoice:example:"), pkg
             rel = os.path.relpath(pkg["pdf_path"], handoff)
             assert re.fullmatch(r"invoices/[0-9]{13}-[0-9a-f]{16}/INV-2026-0012\.pdf", rel), rel
             with open(pkg["pdf_path"], "rb") as f:
