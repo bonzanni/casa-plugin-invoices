@@ -1,5 +1,5 @@
 # server/tools.py
-"""The MCP tools (the 14 of spec 5.4, and `describe_call` for Casa's approval
+"""The MCP tools (the 15 for the agent, and `describe_call` for Casa's approval
 cards): schemas and handlers, registered into
 `invoices_server.TOOLS`. A handler returns text or a dict (sent as JSON) and
 raises for errors; the dispatcher holds the write lock around every tool
@@ -17,6 +17,7 @@ import finalize
 import invoice
 import invoice_pdf
 import invoices_server
+import ledger
 import model
 import numbering
 import store
@@ -33,7 +34,7 @@ invoices_server.USER_ERRORS[:] = [ValidationError, store.StoreError,
 
 def tool(name: str, description: str, properties: dict | None = None,
          required: tuple = (), *, writes: bool = False, setup: bool = True):
-    """Register the decorated handler. `setup=True`: refuse until company.json exists."""
+    """Register the decorated handler. `setup=True`: refuse until a company exists."""
     schema = {"type": "object", "properties": properties or {},
               "required": list(required), "additionalProperties": False}
 
@@ -42,7 +43,7 @@ def tool(name: str, description: str, properties: dict | None = None,
             for key in required:
                 if args.get(key) is None:
                     raise ValidationError(f"{key}: is required")
-            if setup and not store.exists("company.json"):
+            if setup and not ledger.company_ids():
                 raise ValidationError(SETUP_FIRST)
             return fn(args)
         invoices_server.TOOLS[name] = {"description": description, "schema": schema,
@@ -60,11 +61,20 @@ def _key(value, what: str) -> str:
     return value
 
 
-def _company() -> dict:
-    company = store.read_json("company.json")
-    if company is None:
+def _company(company_id) -> dict:
+    return ledger.company(company_id)
+
+
+def _the_company(arg) -> dict:
+    """The company named by `arg`; without one, the only company there is."""
+    if arg is not None:
+        return _company(arg)
+    ids = ledger.company_ids()
+    if not ids:
         raise ValidationError(SETUP_FIRST)
-    return company
+    if len(ids) > 1:
+        raise ValidationError(f"company: say which one ({', '.join(ids)})")
+    return _company(ids[0])
 
 
 def _customer(cid) -> dict:
@@ -96,11 +106,6 @@ def _field(rec: dict, key: str):
     return content.get(key) if isinstance(content, dict) else None
 
 
-def _issued_numbers() -> list[str]:
-    return [n[:-5] for sub in ("invoices", "finalizing") for n in store.listdir(sub)
-            if n.endswith(".json") and not n.startswith(".")]
-
-
 def _content(draft: dict, company: dict, customer: dict) -> dict:
     return invoice.frozen_content(draft, company, customer,
                                   email_template.load(customer, PLUGIN_ROOT))
@@ -121,13 +126,21 @@ def _this_year(company: dict) -> int:
 
 # ---------------------------------------------------------------- company
 
-@tool("invoice_company_get", "Show the sender (company) profile used on every invoice.",
-      setup=False)
+COMPANY_ARG = {"company": {"type": "string", "description": "Company id, e.g. example."}}
+
+
+@tool("invoice_company_list", "List the sender companies (id, name).", setup=False)
+def company_list(args):
+    return {"companies": [{"id": c["id"], "name": c["name"]} for c in ledger.companies()]}
+
+
+@tool("invoice_company_get",
+      "Show the profile of a sender company, as used on its invoices. company may be left "
+      "out while there is only one.", COMPANY_ARG, setup=False)
 def company_get(args):
-    company = store.read_json("company.json")
-    if company is None:
+    if args.get("company") is None and not ledger.company_ids():
         return f"No company is set up yet. {SETUP_FIRST}."
-    return company
+    return _the_company(args.get("company"))
 
 
 def _year_of(pattern: str, number: str) -> tuple[int, int]:
@@ -141,8 +154,10 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
 
 
 @tool("invoice_company_set",
-      "Create or update the sender profile (partial update: only the fields given "
-      "change; null clears an optional field). Fields: name, address_lines[], country, "
+      "Create or update a sender company (partial update: only the fields given "
+      "change; null clears an optional field). company is its id, a slug such as "
+      "\"example\": each company has its own id and its own invoice number series, and "
+      "a new id creates a new company. Fields: name, address_lines[], country, "
       "vat_id, vat_label, registration_id, registration_label, email, iban, bic, bank, "
       "payment_terms_days, default_vat_rate (\"21\"), tax_name, currency, locale "
       "(nl-NL, de-DE, en-GB, en-US), timezone, numbering {pattern (\"INV-{YYYY}-{seq:4}\"), "
@@ -150,15 +165,18 @@ def _year_of(pattern: str, number: str) -> tuple[int, int]:
       "in the series and pass it as last_invoice_number; numbering then continues after it. "
       "Changing numbering.pattern continues the current series at its next number unless "
       "next_seq is given too.",
-      {"fields": {"type": "object", "description": "Company fields to set."},
+      {**COMPANY_ARG, "fields": {"type": "object", "description": "Company fields to set."},
        "last_invoice_number": {"type": "string",
                                "description": "Last number already issued, e.g. INV-2026-0041."}},
-      ("fields",), writes=True, setup=False)
+      ("company", "fields"), writes=True, setup=False)
 def company_set(args):
-    fields = args["fields"]
+    cid, fields = args["company"], args["fields"]
+    if not model.is_company_id(cid):
+        raise ValidationError(f"company: {cid!r} is not a company id "
+                              "(1-40 lowercase letters, digits or '-')")
     if not isinstance(fields, dict):
         raise ValidationError("fields: expected an object")
-    current = store.read_json("company.json")
+    current = store.read_json(f"companies/{cid}.json")
     model.check_new_tax_name(fields.get("tax_name"))
     num_patch = fields.get("numbering") or {}
     if not isinstance(num_patch, dict):
@@ -166,7 +184,7 @@ def company_set(args):
     if "pattern" in num_patch:
         numbering.validate_pattern(num_patch["pattern"])
         numbering.check_new_pattern_length(num_patch["pattern"])
-    company = model.merge_company(current, fields)
+    company = model.merge_company(current, fields, cid)
     n = company["numbering"]
     year = _this_year(company)
     old_pattern = (current or model.COMPANY_DEFAULTS)["numbering"]["pattern"]
@@ -181,7 +199,7 @@ def company_set(args):
         n["seq_year"] = year                # a bare next_seq is for this year
     if n["pattern"] != old_pattern and "next_seq" not in num_patch:
         # Ruling R5: carry the series forward from the old pattern's next number.
-        _number, seq = numbering.next_number(old_pattern, year, _issued_numbers(),
+        _number, seq = numbering.next_number(old_pattern, year, ledger.numbers(cid),
                                              (current or model.COMPANY_DEFAULTS)["numbering"])
         n["next_seq"], n["seq_year"] = seq, year
     last = args.get("last_invoice_number")
@@ -191,8 +209,8 @@ def company_set(args):
         n["seq_year"], seq = _year_of(n["pattern"], last.strip())
         n["next_seq"] = seq + 1
     company = model.validate_company(company)
-    store.write_json("company.json", company)
-    next_number, _ = numbering.next_number(n["pattern"], year, _issued_numbers(), n)
+    store.write_json(f"companies/{cid}.json", company)
+    next_number, _ = numbering.next_number(n["pattern"], year, ledger.numbers(cid), n)
     return {"company": company, "next_invoice_number": next_number}
 
 

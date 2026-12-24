@@ -19,6 +19,7 @@
     "provides_tools": [
       "mcp__plugin_invoices_invoices__describe_call",
       "mcp__plugin_invoices_invoices__invoice_company_get",
+      "mcp__plugin_invoices_invoices__invoice_company_list",
       "mcp__plugin_invoices_invoices__invoice_company_set",
       "mcp__plugin_invoices_invoices__invoice_customer_get",
       "mcp__plugin_invoices_invoices__invoice_customer_list",
@@ -54,6 +55,9 @@
           "result": "safe"
         },
         "invoice_company_get": {
+          "result": "safe"
+        },
+        "invoice_company_list": {
           "result": "safe"
         },
         "invoice_company_set": {

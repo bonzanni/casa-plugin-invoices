@@ -87,8 +87,14 @@ class ToolsTestBase(unittest.TestCase):
         self.assertTrue(text.startswith("error: "), text)
         return text
 
-    def setup_company(self, **extra):
-        return self.ok_json("invoice_company_set", {"fields": COMPANY, **extra})
+    def setup_company(self, cid="example", **extra):
+        return self.ok_json("invoice_company_set",
+                            {"company": cid, "fields": COMPANY, **extra})
+
+    def setup_second(self, **fields):
+        return self.ok_json("invoice_company_set", {
+            "company": "second",
+            "fields": {**COMPANY, "name": "Second Co B.V.", **fields}})
 
     def setup_customer(self, cid="acme", **fields):
         return self.ok_json("invoice_customer_set",
@@ -251,7 +257,7 @@ class TestErrors(ToolsTestBase):
         out = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["id"] for r in out], [7, 8], out)
         self.assertEqual(out[0]["error"]["code"], -32603)
-        self.assertEqual(len(out[1]["result"]["tools"]), 15)
+        self.assertEqual(len(out[1]["result"]["tools"]), 16)
 
     def test_read_tools_skip_a_record_deleted_while_listing(self):
         self.setup_company()
@@ -268,7 +274,7 @@ class TestErrors(ToolsTestBase):
     def test_tools_list(self):
         resp = invoices_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         listed = resp["result"]["tools"]
-        self.assertEqual(len(listed), 15)
+        self.assertEqual(len(listed), 16)
         for t in listed:
             self.assertEqual(t["inputSchema"]["type"], "object", t["name"])
             self.assertTrue(t["description"], t["name"])
@@ -283,6 +289,168 @@ class TestErrors(ToolsTestBase):
                                              {"customer": "x", "fields": CUSTOMER}))
             self.ok("invoice_customer_list")
         self.assertFalse(store.exists("customers/x.json"))
+
+
+class TestCompanies(ToolsTestBase):
+    """The company tools, with one company and with two."""
+
+    def setUp(self):
+        super().setUp()
+        self.year = int(tools.model.today("Europe/Amsterdam")[:4])
+
+    def claim(self, cid, number):
+        """An interrupted finalize: the claim is there, the invoice is not."""
+        store.write_json(f"finalizing/{cid}/{number}.json", {"invoice_number": number})
+
+    def issue(self, cid, number):
+        store.write_json(f"invoices/{cid}/{number}.json", {"invoice_number": number})
+
+    def test_two_companies_are_listed(self):
+        self.assertEqual(self.ok_json("invoice_company_list"), {"companies": []})
+        self.setup_second()
+        self.setup_company()
+        self.assertEqual(self.ok_json("invoice_company_list"),
+                         {"companies": [{"id": "example", "name": "Example Holding B.V."},
+                                        {"id": "second", "name": "Second Co B.V."}]})
+
+    def test_get_needs_the_company_once_there_are_two(self):
+        self.setup_company()
+        self.assertEqual(self.ok_json("invoice_company_get")["id"], "example")
+        self.setup_second()
+        self.assertEqual(self.fails("invoice_company_get"),
+                         "error: company: say which one (example, second)")
+        self.assertEqual(self.ok_json("invoice_company_get", {"company": "second"}),
+                         store.read_json("companies/second.json"))
+        self.assertEqual(self.ok_json("invoice_company_get", {"company": "example"}),
+                         store.read_json("companies/example.json"))
+
+    def test_get_before_setup_and_of_an_unknown_company(self):
+        self.assertEqual(self.ok("invoice_company_get"),
+                         "No company is set up yet. Set up the company first "
+                         "(invoice_company_set).")
+        self.setup_company()
+        for unknown in ("second", "", "../companies/example"):
+            self.assertEqual(self.fails("invoice_company_get", {"company": unknown}),
+                             f"error: no company {unknown} (see invoice_company_list)")
+
+    def test_the_company_helpers(self):
+        with self.assertRaises(tools.ValidationError) as caught:
+            tools._the_company(None)
+        self.assertEqual(str(caught.exception), tools.SETUP_FIRST)
+        self.setup_company()
+        self.assertEqual(tools._the_company(None)["id"], "example")
+        self.setup_second()
+        with self.assertRaises(tools.ValidationError) as caught:
+            tools._the_company(None)
+        self.assertEqual(str(caught.exception), "company: say which one (example, second)")
+        self.assertEqual(tools._the_company("second")["name"], "Second Co B.V.")
+        self.assertEqual(tools._company("second")["name"], "Second Co B.V.")
+        for helper in (tools._company, tools._the_company):
+            with self.assertRaises(tools.ValidationError) as caught:
+                helper("third")
+            self.assertEqual(str(caught.exception),
+                             "no company third (see invoice_company_list)")
+
+    def test_set_changes_the_named_company_only(self):
+        self.setup_company()
+        self.setup_second(bank="Second Bank")
+        first = store.read_json("companies/example.json")
+        out = self.ok_json("invoice_company_set",
+                           {"company": "second", "fields": {"country": "Belgium"}})
+        self.assertEqual({k: out["company"][k] for k in ("id", "name", "bank", "country")},
+                         {"id": "second", "name": "Second Co B.V.", "bank": "Second Bank",
+                          "country": "Belgium"})
+        self.assertEqual(store.read_json("companies/second.json"), out["company"])
+        self.assertEqual(store.read_json("companies/example.json"), first)
+        self.assertEqual(store.listdir("companies"), ["example.json", "second.json"])
+
+    def test_a_new_company_takes_nothing_from_the_first(self):
+        self.setup_company()
+        text = self.fails("invoice_company_set",
+                          {"company": "second", "fields": {"name": "Second Co B.V."}})
+        self.assertEqual(text, "error: company address_lines: is required")
+        self.assertEqual(store.listdir("companies"), ["example.json"])
+
+    def test_set_requires_the_company(self):
+        self.setup_company()
+        self.assertEqual(self.fails("invoice_company_set", {"fields": {"bank": "Other"}}),
+                         "error: company: is required")
+        self.assertEqual(self.ok_json("invoice_company_get")["bank"], COMPANY["bank"])
+
+    def test_set_refuses_another_id_in_the_fields(self):
+        self.assertIn("company id: cannot be changed", self.fails(
+            "invoice_company_set", {"company": "example", "fields": {**COMPANY, "id": "second"}}))
+        self.assertFalse(store.exists("companies"))
+
+    def test_each_company_continues_its_own_series(self):
+        year = self.year
+        self.setup_company(last_invoice_number=f"INV-{year}-0041")
+        r = self.ok_json("invoice_company_set", {
+            "company": "second", "fields": {**COMPANY, "name": "Second Co B.V."},
+            "last_invoice_number": f"INV-{year}-0007"})
+        self.assertEqual(r["next_invoice_number"], f"INV-{year}-0008")
+        r = self.ok_json("invoice_company_set", {"company": "example", "fields": {}})
+        self.assertEqual(r["next_invoice_number"], f"INV-{year}-0042")
+
+    def test_the_next_number_counts_the_companys_own_invoices(self):
+        year = self.year
+        self.setup_company()
+        self.setup_second()
+        self.issue("example", f"INV-{year}-0011")
+        self.claim("example", f"INV-{year}-0012")
+        self.issue("second", f"INV-{year}-0003")
+        for cid, seq in (("example", 13), ("second", 4)):
+            r = self.ok_json("invoice_company_set", {"company": cid, "fields": {}})
+            self.assertEqual(r["next_invoice_number"], f"INV-{year}-{seq:04}")
+
+    def test_a_pattern_change_counts_an_open_claim(self):
+        self.setup_company()
+        self.claim("example", f"INV-{self.year}-0001")
+        out = self.ok_json("invoice_company_set", {
+            "company": "example", "fields": {"numbering": {"pattern": "F{YYYY}.{seq:3}"}}})
+        self.assertEqual(out["next_invoice_number"], f"F{self.year}.002")
+        self.assertEqual(out["company"]["numbering"]["next_seq"], 2)
+
+    def test_a_pattern_change_ignores_the_other_companys_numbers(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year}-0041")
+        self.setup_second()
+        self.issue("example", f"INV-{self.year}-0042")
+        self.issue("second", f"INV-{self.year}-0001")
+        out = self.ok_json("invoice_company_set", {
+            "company": "second", "fields": {"numbering": {"pattern": "F{YYYY}.{seq:3}"}}})
+        self.assertEqual(out["next_invoice_number"], f"F{self.year}.002")
+        self.assertEqual(out["company"]["numbering"],
+                         {"pattern": "F{YYYY}.{seq:3}", "next_seq": 2, "seq_year": self.year})
+
+    def test_a_company_argument_that_is_no_id_writes_nothing(self):
+        for bad in ("Example", "a/b", "..", "", "-a", "a" * 41, 5):
+            text = self.fails("invoice_company_set", {"company": bad, "fields": COMPANY})
+            self.assertEqual(text, f"error: company: {bad!r} is not a company id "
+                                   "(1-40 lowercase letters, digits or '-')")
+        self.assertFalse(store.exists("companies"))
+
+    def test_numbering_cannot_be_cleared_through_the_tool(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year}-0041")
+        self.assertIn("numbering: cannot be cleared", self.fails(
+            "invoice_company_set", {"company": "example", "fields": {"numbering": None}}))
+        self.assertEqual(self.ok_json("invoice_company_get")["numbering"]["next_seq"], 42)
+
+    def test_the_setup_gate_needs_a_company(self):
+        refused = "error: Set up the company first (invoice_company_set)"
+        store.write_json("company.json", COMPANY)           # not where companies live
+        store.write_json("companies/Not An Id.json", COMPANY)
+        self.assertEqual(self.fails("invoice_discard", {"draft_id": "X"}), refused)
+        self.setup_second()                                 # any company will do
+        self.assertEqual(self.fails("invoice_discard", {"draft_id": "X"}), "error: no draft X")
+
+    def test_company_tools_schemas_and_lock(self):
+        schemas = {n: invoices_server.TOOLS[f"invoice_company_{n}"]
+                   for n in ("list", "get", "set")}
+        self.assertEqual({n: (sorted(t["schema"]["properties"]), t["schema"]["required"],
+                              t["writes"]) for n, t in schemas.items()},
+                         {"list": ([], [], False), "get": (["company"], [], False),
+                          "set": (["company", "fields", "last_invoice_number"],
+                                  ["company", "fields"], True)})
 
 
 class TestCompany(ToolsTestBase):
