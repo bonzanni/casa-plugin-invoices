@@ -65,7 +65,6 @@ class DescribeBase(test_tools.ToolsTestBase):
 
 
 class TestFinalize(DescribeBase):
-
     def test_the_sender_the_customer_the_period_and_the_total_of_the_draft(self):
         draft, ref = self.new(items=ITEMS, period="2026-12", invoice_date="2026-12-31")
         self.assertEqual(self.describe("invoice_finalize", self.args(draft, ref)), [
@@ -259,6 +258,20 @@ class TestCustomerRemove(DescribeBase):
         self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [
             line("Customer", NAMED), line("Invoices", "2 issued, the latest dated 2026-11-30")])
 
+    def test_an_invoice_whose_claim_is_still_open_is_counted_once(self):
+        draft, ref = self.new(items=ITEMS, invoice_date="2026-12-31")
+
+        def stop(step):
+            if step == "draft_deleted":
+                raise RuntimeError("stopped before the claim was deleted")
+        with mock.patch.object(finalize, "_STEP_HOOK", stop):
+            self.fails("invoice_finalize", self.args(draft, ref))
+        self.assertEqual(store.listdir("drafts"), [])
+        for records in (finalize.ledger.invoices(), finalize.ledger.claims()):
+            self.assertEqual([r["content"]["customer_id"] for r in records], ["acme"])
+        self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [
+            line("Customer", NAMED), line("Invoices", "1 issued, the latest dated 2026-12-31")])
+
     def test_an_invoice_with_no_date_is_counted_without_one(self):
         undated = {k: v for k, v in LEGACY.items() if k != "invoice_date"}
         store.write_json(f"invoices/example/{LEGACY['invoice_number']}.json", undated)
@@ -337,7 +350,7 @@ class TestAnswer(DescribeBase):
         store.delete(f"drafts/{draft}.json")
         for date in ("2026-11\u202e-28", "2" * 200):
             store.write_json("invoices/example/N1.json", {**LEGACY, "invoice_number": "N1",
-                                                  "invoice_date": date})
+                                                          "invoice_date": date})
             self.assertEqual(self.describe("invoice_customer_remove", {"customer": "acme"}), [])
             store.delete("invoices/example/N1.json")
         self.assertEqual(len(self.describe("invoice_customer_remove", {"customer": "acme"})), 2)
