@@ -89,6 +89,25 @@ class TestCompany(unittest.TestCase):
         with self.assertRaisesRegex(model.ValidationError, "numbering"):
             model.merge_company(c, {"numbering": None}, "example")
 
+    def test_a_stored_starting_year_cannot_be_cleared(self):
+        c = model.merge_company(None, COMPANY, "example")
+        c["numbering"].update(next_seq=42, seq_year=2026)
+        for patch in ({"seq_year": None}, {"next_seq": 50, "seq_year": None},
+                      {**c["numbering"], "seq_year": None}):
+            with self.assertRaises(ValidationError) as cm:
+                model.merge_company(c, {"numbering": patch}, "example")
+            self.assertEqual(str(cm.exception), "numbering.seq_year: cannot be cleared; "
+                                                "set last_invoice_number or next_seq with its year")
+
+    def test_a_starting_year_that_is_not_set_may_be_repeated_and_a_set_one_changed(self):
+        fresh = model.merge_company(None, {**COMPANY, "numbering": {"seq_year": None}}, "example")
+        self.assertIsNone(fresh["numbering"]["seq_year"])
+        self.assertEqual(model.merge_company(fresh, fresh, "example"), fresh)
+        c = model.merge_company(fresh, {"numbering": {"next_seq": 42, "seq_year": 2026}}, "example")
+        self.assertEqual(model.merge_company(c, c, "example"), c)
+        c = model.merge_company(c, {"numbering": {"next_seq": 1, "seq_year": 2027}}, "example")
+        self.assertEqual((c["numbering"]["next_seq"], c["numbering"]["seq_year"]), (1, 2027))
+
     def test_the_asked_id_replaces_a_stored_one(self):
         c = model.merge_company(None, COMPANY, "example")
         self.assertEqual(model.merge_company({**c, "id": "other"}, {}, "example")["id"], "example")

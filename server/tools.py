@@ -26,7 +26,7 @@ from model import ValidationError
 PLUGIN_ROOT = str(pathlib.Path(__file__).resolve().parents[1])
 OUTBOX_ENV = "CASA_PLUGIN_OUTBOX_DIR"
 DEFAULT_OUTBOX = "/data/plugin-outbox"
-SETUP_FIRST = "Set up the company first (invoice_company_set)"
+SETUP_FIRST = "Set up a company first (invoice_company_set)"
 
 invoices_server.USER_ERRORS[:] = [ValidationError, store.StoreError,
                                   finalize.RefMismatch, finalize.PublishError]
@@ -55,7 +55,7 @@ def tool(name: str, description: str, properties: dict | None = None,
 # ---------------------------------------------------------------- helpers
 
 def _key(value, what: str) -> str:
-    """A file-name key (customer id, draft id, invoice number) or ValidationError."""
+    """A file-name key (customer id, draft id) or ValidationError."""
     if not isinstance(value, str) or not value or "/" in value or value.startswith("."):
         raise ValidationError(f"{what}: {value!r} is not valid")
     return value
@@ -297,7 +297,9 @@ def _sender_and_source(cid: str, company_id, choice) -> tuple[dict, dict | None]
     mine = [r for r in ledger.invoices() if _field(r, "customer_id") == cid]
 
     def latest(records):
-        return max(records, key=lambda r: (_field(r, "invoice_date") or "", r["invoice_number"]))
+        # Two companies' numbers say nothing about which came last; the moment of finalize does.
+        return max(records, key=lambda r: (_field(r, "invoice_date") or "",
+                                           r.get("finalized_at") or "", r["invoice_number"]))
 
     if company_id is None:
         senders = sorted({r["company_id"] for r in mine})
@@ -392,7 +394,7 @@ def _invoice_view(rec: dict) -> dict:
     view = {k: rec.get(k) for k in ("company_id", "invoice_number", "legacy", "source_draft",
                                     "finalized_at") if rec.get(k) is not None}
     for k in ("customer_id", "invoice_date", "due_date", "period", "line_items",
-              "vat_rate", "notes", "source_invoice"):
+              "vat_rate", "notes", "source_invoice", "source_company"):
         if _field(rec, k) is not None:
             view[k] = _field(rec, k)
     content = rec.get("content")
@@ -418,7 +420,12 @@ def invoice_get(args):
         draft = store.read_json(f"drafts/{_key(key, 'id')}.json")
         if draft is not None:
             return _summary(draft, _draft_company(draft), _customer(draft["customer_id"]))
-    return _invoice_view(_issued(key))
+    try:
+        return _invoice_view(_issued(key))
+    except ledger.NoInvoice:
+        if "/" in str(key):
+            raise
+        raise ValidationError(f"no draft or invoice {key}") from None
 
 
 @tool("invoice_list",

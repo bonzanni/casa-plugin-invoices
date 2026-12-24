@@ -221,7 +221,7 @@ class TestErrors(ToolsTestBase):
                            ("invoice_edit", {"draft_id": "X", "operations": []}),
                            ("invoice_finalize", {"draft_id": "X", "customer": "c",
                                                  "approval_ref": "r"})):
-            self.assertIn("Set up the company first (invoice_company_set)",
+            self.assertIn("Set up a company first (invoice_company_set)",
                           self.fails(name, args), name)
         # company/customer tools work before setup
         self.ok("invoice_company_get")
@@ -326,7 +326,7 @@ class TestCompanies(ToolsTestBase):
 
     def test_get_before_setup_and_of_an_unknown_company(self):
         self.assertEqual(self.ok("invoice_company_get"),
-                         "No company is set up yet. Set up the company first "
+                         "No company is set up yet. Set up a company first "
                          "(invoice_company_set).")
         self.setup_company()
         for unknown in ("second", "", "../companies/example"):
@@ -468,8 +468,20 @@ class TestCompanies(ToolsTestBase):
             "invoice_company_set", {"company": "example", "fields": {"numbering": None}}))
         self.assertEqual(self.ok_json("invoice_company_get")["numbering"]["next_seq"], 42)
 
+    def test_a_starting_year_cannot_be_cleared_through_the_tool(self):
+        self.setup_company(last_invoice_number=f"INV-{self.year}-0041")
+        before = store.read_json("companies/example.json")
+        for patch in ({"seq_year": None}, {"next_seq": 1, "seq_year": None}):
+            self.assertEqual(self.fails("invoice_company_set", {
+                "company": "example", "fields": {"numbering": patch}}),
+                "error: numbering.seq_year: cannot be cleared; set last_invoice_number or "
+                "next_seq with its year")
+        self.assertEqual(store.read_json("companies/example.json"), before)
+        out = self.ok_json("invoice_company_set", {"company": "example", "fields": {}})
+        self.assertEqual(out["next_invoice_number"], f"INV-{self.year}-0042")
+
     def test_the_setup_gate_needs_a_company(self):
-        refused = "error: Set up the company first (invoice_company_set)"
+        refused = "error: Set up a company first (invoice_company_set)"
         store.write_json("company.json", COMPANY)           # not where companies live
         store.write_json("companies/Not An Id.json", COMPANY)
         self.assertEqual(self.fails("invoice_discard", {"draft_id": "X"}), refused)
@@ -803,6 +815,38 @@ class TestSenders(ToolsTestBase):
         self.assertIn("Copied from: INV-2026-0001 (third)", summary)
         self.assertIn("Licence", summary)
 
+    def same_day(self, first, last):
+        """Both companies issue INV-2026-0001 on one date, `last` an hour after `first`."""
+        self.both()
+        for cid, items, hour in ((first, ITEMS, "10"), (last, self.LICENCE, "11")):
+            self.issue(cid, items=items)
+            path = f"invoices/{cid}/INV-2026-0001.json"
+            store.write_json(path, {**store.read_json(path),
+                                    "finalized_at": f"2026-10-31T{hour}:00:00+00:00"})
+
+    def test_the_last_of_two_invoices_of_one_date_is_the_one_finalized_last(self):
+        for first, last in (("example", "second"), ("second", "example")):
+            with self.subTest(last=last):
+                self.setUp()
+                self.same_day(first, last)
+                self.assertEqual(self.fails("invoice_new", {"customer": "acme"}),
+                                 self.BOTH.replace("(second/", f"({last}/")
+                                          .replace("from second.", f"from {last}."))
+                self.setup_company("third")
+                summary = self.ok("invoice_new", {"customer": "acme", "company": "third"})
+                self.assertIn(f"Copied from: INV-2026-0001 ({last})", summary)
+                self.assertIn("Licence", summary)
+                self.assertNotIn("Management fee", summary)
+
+    def test_the_invoice_date_goes_before_the_moment_of_finalize(self):
+        self.same_day("example", "second")
+        path = "invoices/example/INV-2026-0001.json"
+        record = store.read_json(path)
+        record["content"]["invoice_date"] = "2026-11-01"
+        store.write_json(path, record)
+        self.assertIn("the last invoice (example/INV-2026-0001) was from example",
+                      self.fails("invoice_new", {"customer": "acme"}))
+
     def test_case_1_no_history(self):
         self.both()
         args = {"customer": "acme", "company": "second"}
@@ -825,6 +869,31 @@ class TestSenders(ToolsTestBase):
         self.assertEqual(self.fails("invoice_new", {**args, "from": "INV-2026-0001"}),
                          "error: ambiguous invoice INV-2026-0001: use one of "
                          "example/INV-2026-0001, second/INV-2026-0001")
+
+    def test_the_view_of_a_copied_invoice_names_the_source_and_its_company(self):
+        self.both()
+        self.issue("example")
+        self.issue("second", items=self.LICENCE)
+        self.issue("second", **{"from": "example/INV-2026-0001"}, items=None)
+        view = self.ok_json("invoice_get", {"id": "second/INV-2026-0002"})
+        self.assertEqual((view["source_company"], view["source_invoice"]),
+                         ("example", "INV-2026-0001"))
+        view = self.ok_json("invoice_get", {"id": "second/INV-2026-0001"})
+        self.assertNotIn("source_company", view)
+        self.assertNotIn("source_invoice", view)
+
+    def test_a_key_nothing_has_says_what_was_looked_for(self):
+        self.issue_both()
+        for key, text in (("ZZZZ", "no draft or invoice ZZZZ"),
+                          ("second/ZZZZ", "no invoice second/ZZZZ"),
+                          ("INV-2026-0001", "ambiguous invoice INV-2026-0001: use one of "
+                                            "example/INV-2026-0001, second/INV-2026-0001")):
+            self.assertEqual(self.fails("invoice_get", {"id": key}), f"error: {text}")
+        store.write_json("finalizing/second/INV-2026-0002.json",
+                         {"invoice_number": "INV-2026-0002"})
+        self.assertEqual(self.fails("invoice_get", {"id": "INV-2026-0002"}),
+                         "error: invoice second/INV-2026-0002: that finalize is not complete; "
+                         "finalize the draft again")
 
     def test_a_unique_bare_number_uses_its_folder_even_with_conflicting_ids(self):
         self.both()
@@ -992,7 +1061,7 @@ class TestSenders(ToolsTestBase):
             self.assertNotIn(other, summary)
 
     def test_tools_work_once_any_company_exists(self):
-        self.assertIn("Set up the company first", self.fails("invoice_list"))
+        self.assertIn("Set up a company first", self.fails("invoice_list"))
         self.setup_second()
         self.assertEqual(self.ok_json("invoice_list"), {"drafts": [], "invoices": []})
 

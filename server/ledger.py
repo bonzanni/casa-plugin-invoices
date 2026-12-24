@@ -5,6 +5,10 @@ import model
 import store
 
 
+class NoInvoice(model.ValidationError):
+    """The reference names no invoice of any company."""
+
+
 def _json_stems(folder: str) -> list[str]:
     return [name.removesuffix(".json") for name in store.listdir(folder)
             if not name.startswith(".") and name.endswith(".json")
@@ -79,7 +83,7 @@ def numbers(company_id: str) -> list[str]:
 
 def resolve(ref) -> tuple[str, str]:
     """Resolve a bare or company-qualified number to one issued invoice."""
-    missing = model.ValidationError(f"no invoice {ref}")
+    missing = NoInvoice(f"no invoice {ref}")
     if not isinstance(ref, str) or "\x00" in ref:
         raise missing
     parts = ref.split("/")

@@ -155,6 +155,12 @@ def merge_company(current: dict | None, patch: dict, company_id: str) -> dict:
     if "numbering" in patch and patch["numbering"] is None:
         raise ValidationError(
             "numbering: cannot be cleared; set pattern, next_seq or last_invoice_number")
+    # Without its year the starting number no longer counts, with the same result.
+    numbering = patch.get("numbering")
+    if (isinstance(numbering, dict) and "seq_year" in numbering and numbering["seq_year"] is None
+            and current is not None and current["numbering"]["seq_year"] is not None):
+        raise ValidationError("numbering.seq_year: cannot be cleared; "
+                              "set last_invoice_number or next_seq with its year")
     c["id"] = company_id
     # Fields the defaults supply are re-filled if a patch cleared them.
     for k, v in COMPANY_DEFAULTS.items():
